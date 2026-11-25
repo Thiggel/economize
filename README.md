@@ -104,7 +104,7 @@ backends and the techniques it combines with.
 Every method economize implements, the result we measured against the number its paper reports, and whether the result reproduces. Partial means the result lies outside a reasonable range of the paper's, with the reason next to the verdict. [Reproductions](https://thiggel.github.io/economize/reproductions/) holds each study.
 
 <!-- method-status:start -->
-66 methods: 16 reproduced, 5 partial, 45 not yet compared. Results read economize vs paper; the linked studies hold every number, the model, the hardware and the command.
+67 methods: 16 reproduced, 5 partial, 46 not yet compared. Results read economize vs paper; the linked studies hold every number, the model, the hardware and the command.
 
 **Drafting**
 

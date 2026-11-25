@@ -18,8 +18,8 @@ from torch import nn
 from economize import TechniqueConfig
 from economize.techniques.dflash import DFlashConfig
 from economize.techniques.draft_model import DraftModelConfig
-from economize.techniques.draft_prune import DraftPruneConfig
 from economize.techniques.draft_model_hier import HierDraftModelConfig
+from economize.techniques.draft_prune import DraftPruneConfig
 from economize.techniques.draft_with import DraftWith
 from economize.techniques.duo_attention import DuoAttentionConfig
 from economize.techniques.dynamic_depth import (
