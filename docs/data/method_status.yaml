@@ -73,6 +73,11 @@ methods:
     result: speedup 1.58× vs 1.52×, MAT 2.48 vs 2.28 (Vicuna-7B with vicuna-68m, Spec-Bench)
     studies: [draft-model-vicuna-7b]
     note: economize drafts a fixed 5 tokens where the reference adapts the count, hence the higher MAT.
+  - method: Draft model accelerated by economize techniques
+    technique: draft_model_hier
+    paper: "2211.17192"
+    status: not-compared
+    note: Lossless by construction; no paper number for a draft LM that drafts with its own drafter.
   - method: Draft model on another device
     technique: placed_draft_model
     paper: "2211.17192"

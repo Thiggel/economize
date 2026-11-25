@@ -137,5 +137,17 @@ class JumpConfig(TechniqueConfig):
         if r < self.target_layer or self.source_layer > r:
             raise ConfigError(f"need target_layer <= exit_layer and source_layer <= exit_layer, got m, u, r = "
                               f"{self.target_layer}, {self.source_layer}, {r}")
+        # A KV-sharing layer (Gemma-3n/4) attends over the cache of an earlier layer. Inside the jump window it would
+        # read K/V that its producer never wrote at the draft positions when the producer lies at or below m.
+        stale = [(i, adapter.kv_source(i)) for i in range(self.target_layer + 1, r + 1)
+                 if adapter.kv_source(i) != i and adapter.kv_source(i) <= self.target_layer]
+        if stale:
+            layer, source = stale[0]
+            raise ConfigError(
+                f"the jump window m+1..r = {self.target_layer + 1}..{r} holds KV-sharing layers that read the cache of "
+                f"layers at or below target_layer={self.target_layer} (e.g. layer {layer} reads layer {source}), "
+                "which the jump step never runs; raise target_layer above every such source or end the window "
+                "before the first KV-sharing layer"
+            )
         if self.resolved_mixer == "layer_attention" and adapter.hidden_size % self.mixer_heads:
             raise ConfigError(f"hidden size {adapter.hidden_size} is not divisible by mixer_heads={self.mixer_heads}")
