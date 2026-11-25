@@ -104,7 +104,7 @@ backends and the techniques it combines with.
 Every method economize implements, the result we measured against the number its paper reports, and whether the result reproduces. Partial means the result lies outside a reasonable range of the paper's, with the reason next to the verdict. [Reproductions](https://thiggel.github.io/economize/reproductions/) holds each study.
 
 <!-- method-status:start -->
-65 methods: 16 reproduced, 5 partial, 44 not yet compared. Results read economize vs paper; the linked studies hold every number, the model, the hardware and the command.
+66 methods: 16 reproduced, 5 partial, 45 not yet compared. Results read economize vs paper; the linked studies hold every number, the model, the hardware and the command.
 
 **Drafting**
 
@@ -145,6 +145,7 @@ Every method economize implements, the result we measured against the number its
 | Method | Technique | Result (economize vs paper) | Status |
 |---|---|---|---|
 | [Draft quantization (QSpec-style)](https://arxiv.org/abs/2410.11305) | [`draft_quant`](https://thiggel.github.io/economize/tutorials/draft_quant/) | — | ⚪ Not yet compared: Applied to other drafters; no single paper number for it. |
+| [Drafter-only 2:4 pruning](https://arxiv.org/abs/2104.08378) | [`draft_prune`](https://thiggel.github.io/economize/tutorials/draft_prune/) | — | ⚪ Not yet compared: Applied to other drafters; no single paper number for it. |
 
 **Dynamic depth**
 

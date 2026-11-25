@@ -5,8 +5,9 @@ autodiscovery.
 * :mod:`.formats`: weight-file I/O (:func:`first_file`, :func:`load_state_file`, :func:`detect_config_dir`,
   :func:`require_weights`, :func:`state_shapes`).
 * :mod:`.drafters`: drafter mechanics (:class:`GraphedStep`, :class:`BoundedDrafter`, :class:`CommittedColumns`,
-  :func:`previous_states`, :class:`ObserveCosts`, :func:`take_rows`) and :class:`DraftModules`, the protocol of a
-  drafter technique that names its own modules.
+  :func:`previous_states`, :class:`ObserveCosts`, :func:`take_rows`), :class:`DraftModules`, the protocol of a
+  drafter technique that names its own modules, and :func:`own_linears`, the linear maps a draft-only weight
+  transform may change (``draft_quant``, ``draft_prune``).
 * :mod:`.training`: :class:`StepDrafterDefaults`, the common answers of ``economize.train``'s step protocol, and the
   learning rates of draft-path LoRA factors and layer copies (:data:`LORA_LR`, :data:`BLOCK_LR`).
 * :mod:`.head`: draft heads restricted to a draft vocabulary (:class:`HeadSliceable`, :class:`HeadInput`,
@@ -34,7 +35,9 @@ from .drafters import (
     StepWrap,
     TensorFn,
     graphed,
+    own_linears,
     previous_states,
+    storage_key,
     take_rows,
 )
 from .formats import (
@@ -102,9 +105,11 @@ __all__ = [
     "graphed",
     "greedy_select",
     "load_state_file",
+    "own_linears",
     "previous_states",
     "require_weights",
     "state_shapes",
+    "storage_key",
     "take_rows",
     "tree_step_context",
 ]

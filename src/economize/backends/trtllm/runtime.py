@@ -65,7 +65,7 @@ TRTLLM = ExportRuntime(
                                         "depth routing)"),
         "drafting": (Role.DRAFTER, "the TensorRT-LLM export writes draft-target, Medusa and n-gram speculation; "
                                    "this drafter has no TensorRT-LLM model"),
-        "draft-compression": (Role.DRAFT_OPTION, "TensorRT-LLM runs the draft checkpoint it is given; quantize the "
+        "draft-compression": (Role.DRAFT_OPTION, "TensorRT-LLM runs the draft checkpoint it is given; compress the "
                                                  "draft model itself"),
         "KV-quantization": (Role.KV_CACHE, "TensorRT-LLM's cache types are fp8 and int8 with one scale per layer; it "
                                            "has no per-token or KIVI cache"),

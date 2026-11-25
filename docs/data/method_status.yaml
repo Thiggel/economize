@@ -175,6 +175,11 @@ methods:
     paper: "2410.11305"
     status: not-compared
     note: Applied to other drafters; no single paper number for it.
+  - method: Drafter-only 2:4 pruning
+    technique: draft_prune
+    paper: "2104.08378"
+    status: not-compared
+    note: Applied to other drafters; no single paper number for it.
   # Dynamic depth
   - method: CALM
     technique: calm

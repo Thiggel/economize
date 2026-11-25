@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import inspect
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeVar, cast, overload, runtime_checkable
 
@@ -30,7 +30,9 @@ __all__ = [
     "StepWrap",
     "TensorFn",
     "graphed",
+    "own_linears",
     "previous_states",
+    "storage_key",
     "take_rows",
 ]
 
@@ -60,6 +62,45 @@ class DraftModules(Protocol):
     def draft_modules(self) -> dict[str, nn.Module]:
         """The drafter's own modules by qualified name (no shared base-model layers)."""
         ...
+
+
+def own_linears(
+    drafter: nn.Module,
+    targets: Sequence[str],
+    exclude: Sequence[str] = (),
+    base_parameters: Iterable[nn.Parameter] = (),
+) -> dict[str, nn.Linear]:
+    """The drafter's own ``nn.Linear`` maps that the globs ``targets`` and ``exclude`` select, for techniques that
+    transform the draft path only (``draft_quant``, ``draft_prune``).
+
+    The candidates are :meth:`DraftModules.draft_modules` when the drafter names its modules, else its whole module
+    tree. A map whose weight lives in the same storage as one of ``base_parameters`` is shared with the verified
+    model and left out, so a drafter that wraps a base weight in a new ``nn.Parameter`` (or holds a view of one)
+    never gets it changed in place.
+    """
+    from ...core.calibration import select_modules
+
+    shared = {storage_key(p) for p in base_parameters}
+    own = drafter.draft_modules() if isinstance(drafter, DraftModules) else drafter.named_modules()
+    linears = {
+        name: module
+        for name, module in dict(own).items()
+        if isinstance(module, nn.Linear) and storage_key(module.weight) not in shared
+    }
+    selected = select_modules(linears, targets, exclude)
+    return {name: module for name, module in selected.items() if isinstance(module, nn.Linear)}
+
+
+def storage_key(tensor: torch.Tensor) -> tuple[str, int]:
+    """The device and address of the storage behind ``tensor``; the object identity for a tensor without one (a
+    tensor subclass that wraps several tensors, a meta or empty tensor)."""
+    try:
+        pointer = tensor.untyped_storage().data_ptr()
+    except (NotImplementedError, RuntimeError, TypeError):
+        pointer = 0
+    if pointer == 0:
+        return ("object", id(tensor))
+    return (str(tensor.device), pointer)
 
 
 @overload

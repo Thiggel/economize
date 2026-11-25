@@ -158,6 +158,8 @@ _REFUSALS: dict[str, tuple[Role, str]] = {
                               "that drafts with the target itself on retrieved chunks of its KV cache"),
     "frspec": (Role.DRAFT_OPTION, "llama.cpp has no reduced draft vocabulary"),
     "draft_quant": (Role.DRAFT_OPTION, "quantize the draft LM's GGUF instead (llama-quantize draft.gguf)"),
+    "draft_prune": (Role.DRAFT_OPTION, "llama.cpp has no 2:4 sparse kernels; it runs the draft model it is given "
+                                       "dense"),
     "kv_fp8": (Role.KV_CACHE, "llama.cpp has no fp8 KV cache (its cache types are f16, bf16, q8_0, q4_0, ...)"),
     "kv_evict": (Role.KV_EVICTION, "llama.cpp has no score-based KV eviction (only --context-shift)"),
     "teal": (Role.FORWARD, "llama.cpp has no activation-sparse kernels"),

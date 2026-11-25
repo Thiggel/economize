@@ -20,10 +20,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 import torch
-from torch import Tensor, nn
+from torch import nn
 
 from ...core.calibration import select_modules
-from .._drafting.drafters import DraftModules
+from .._drafting.drafters import own_linears
 from .._weights.snapshot import ParameterSnapshot
 from .config import DraftQuantConfig
 from .model import quantizable, quantize_modules, split_quantizable
@@ -57,28 +57,7 @@ def split_draft_modules(
 def _selected(
     drafter: nn.Module, config: DraftQuantConfig, base_parameters: Iterable[nn.Parameter]
 ) -> dict[str, nn.Linear]:
-    shared = {_storage_key(p) for p in base_parameters}
-    own = drafter.draft_modules() if isinstance(drafter, DraftModules) else drafter.named_modules()
-    candidates: dict[str, nn.Module] = dict(own)
-    linears = {
-        name: module
-        for name, module in candidates.items()
-        if isinstance(module, nn.Linear) and _storage_key(module.weight) not in shared
-    }
-    selected = select_modules(linears, config.targets, config.exclude)
-    return {name: module for name, module in selected.items() if isinstance(module, nn.Linear)}
-
-
-def _storage_key(tensor: Tensor) -> tuple[str, int]:
-    """The device and address of the storage behind ``tensor``; the object identity for a tensor without one (a
-    tensor subclass that wraps several tensors, a meta or empty tensor)."""
-    try:
-        pointer = tensor.untyped_storage().data_ptr()
-    except (NotImplementedError, RuntimeError, TypeError):
-        pointer = 0
-    if pointer == 0:
-        return ("object", id(tensor))
-    return (str(tensor.device), pointer)
+    return own_linears(drafter, config.targets, config.exclude, base_parameters)
 
 
 @dataclass
