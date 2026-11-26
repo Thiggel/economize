@@ -17,6 +17,7 @@ attach time (Capability `WEIGHTS`), and three hook the activations (Capability `
 | `cats` | CATS [@lee2024cats] | skips the FFN channels whose activated gate is below a threshold | activations | yes |
 | `dejavu` | Deja Vu [@liu2023dejavu] | a trained low-rank predictor per layer chooses the FFN channels to compute | activations | yes (and a predictor fit) |
 | `draft_quant` | (QSpec-style draft-only precision) | quantizes only the drafter's own weights | 100, after the drafter | no |
+| `draft_prune` | (drafter-only N:M sparsity) | prunes only the drafter's own weights to 2:4 | 100, after the drafter | no |
 
 A recipe applies the `WEIGHTS` techniques in increasing `order` (layers are removed before anything is
 calibrated, quantization sees pruned and factorized weights), then `ACTIVATIONS`, `KV_CACHE`, `DEPTH` and
@@ -593,6 +594,22 @@ path leaves them in full precision; `quantized_copy` builds a quantized copy of 
 a layer-override hook in the drafter. It needs exactly one drafter in the
 recipe and `detach()` restores the drafter's weights bit for bit. What it buys is a cheaper draft step (fewer weight
 bytes in memory-bound decoding) at a possibly lower acceptance rate.
+
+## Drafter-only pruning: `draft_prune`
+
+```python
+from economize.techniques.draft_prune import DraftPruneConfig
+from economize.techniques.eagle3 import Eagle3Config
+
+model = economize.apply(hf_model, Eagle3Config(), DraftPruneConfig(semi_structured_kernel="auto"))
+```
+
+The pruning counterpart of `draft_quant`, and lossless for the same reason. It selects the same modules, keeps the
+`n` largest magnitudes of every `m` consecutive input weights (2:4 by default) and stores each map as a 2:4
+semi-structured tensor on a CUDA GPU of sm80 or newer; `semi_structured=False` keeps the masked dense weights. Maps
+whose input width is not a multiple of `m` stay dense. At batch 1 a draft step is bound by memory traffic and the
+sparse GEMM gains mostly on wide MLP projections; `"auto"` times each shape and keeps a map dense when the sparse
+kernel is slower. `detach()` restores the drafter's weights bit for bit.
 
 ## Combining
 

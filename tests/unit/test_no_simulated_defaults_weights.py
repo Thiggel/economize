@@ -21,6 +21,7 @@ from helpers import make_tiny_model
 REAL_DEFAULTS: dict[str, set[str]] = {
     "quant": {"transformers", "vllm", "sglang", "onnx", "gguf"},  # mlx: untested, economize never ran MLX
     "draft_quant": {"transformers"},
+    "draft_prune": {"transformers"},
     "prune": {"transformers"},
     "lowrank": {"transformers", "vllm", "onnx"},
     "littlebit": {"transformers"},

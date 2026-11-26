@@ -27,6 +27,10 @@ UNSUPPORTED: dict[str, tuple[Role, str]] = {
     "suffix_decoding": (Role.DRAFTER, "SGLang has no suffix-tree proposer (vLLM's suffix method)" + _VLLM),
     "lookahead": (Role.DRAFTER, "Jacobi / lookahead decoding needs n-gram pools filled by the verifier's own "
                                 "guesses; SGLang's NGRAM proposer has no such pool" + _HF),
+    "draft_model_hier": (Role.DRAFTER, "hierarchical drafting accelerates the draft LM with economize techniques "
+                                       "of its own, while SGLang's STANDALONE proposer runs the draft LM as one plain "
+                                       "forward per draft token; a quantized draft LM alone serves as draft_model"
+                                       + _HF),
     "kangaroo": (Role.DRAFTER, "Kangaroo drafts with its own adapter model over the target's shallow layers, a "
                                "draft model class SGLang's EAGLE worker does not provide" + _VLLM),
     "knapspec": (Role.DRAFTER, "KnapSpec picks the skipped layers per context during decoding; SGLang's draft "

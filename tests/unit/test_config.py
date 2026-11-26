@@ -17,7 +17,7 @@ from economize import ConfigError, DecodeConfig, JumpConfig, UnknownNameError
         (dict(target_layer=5, source_layer=4), "target_layer <= source_layer"),
         (dict(target_layer=-1, source_layer=4), "target_layer <= source_layer"),
         (dict(target_layer=2, source_layer=4, exit_layer=3), "source_layer <= exit_layer"),
-        (dict(target_layer=4, source_layer=4, exit_layer=4), "at least one layer"),
+        (dict(target_layer=4, source_layer=3, exit_layer=3), "target_layer <= source_layer"),
         (dict(target_layer=2, source_layer=4, extra_source_layers=(4,)), "extra_source_layers"),
         (dict(target_layer=2, source_layer=4, predictor_width=0.0), "predictor_width"),
         (dict(target_layer=2, source_layer=4, predictor_depth=0), "predictor_depth"),
@@ -27,6 +27,13 @@ from economize import ConfigError, DecodeConfig, JumpConfig, UnknownNameError
 def test_jump_config_rejects_invalid_values(kwargs: dict, message: str) -> None:
     with pytest.raises(ConfigError, match=message):
         JumpConfig(**kwargs)
+
+
+def test_jump_config_accepts_an_empty_window() -> None:
+    """m = u = r: the predictor alone produces the drafted state (EAGLE's corner of the (m, u, r) grid)."""
+    config = JumpConfig(target_layer=4, source_layer=4, exit_layer=4, predictor="block")
+    assert config.exit_layer_of(6) == 4
+    assert JumpConfig(target_layer=6, source_layer=6).exit_layer_of(6) == 6
 
 
 def test_config_errors_are_value_errors() -> None:

@@ -37,6 +37,7 @@ All drafters share these properties, tested per drafter in `tests/techniques/tes
 | Lookahead decoding | `lookahead` | no | | | none |
 | REST retrieval | `rest` | no | | `SuffixIndex` datastores | none |
 | SuffixDecoding | `suffix_decoding` | no | | `SuffixIndex` datastores | none |
+| Draft model with its own drafter or quantization | `draft_model_hier` | through the inner technique | | any HF causal LM | `test_draft_model_hier.py` |
 | Second draft model on another GPU | `placed_draft_model` | no | | any HF causal LM | none |
 | Gemma-4 MTP assistant | `gemma4_assistant` | no | | `google/gemma-4-*-assistant` | none |
 
@@ -169,6 +170,16 @@ logits move back to the model's head device, and nothing else crosses: the base 
 verification stay where they are. It is meant for drafts that do not fit next to the base model on one GPU (for
 Gemma-4-31B on an A100-80: `gemma-4-12B-it`, `gemma-4-26B-A4B-it`). Timing tables count such rows as two GPUs.
 Peak-memory numbers that read `torch.cuda.max_memory_allocated()` of the base device leave out the draft device.
+
+## Hierarchical drafting (`draft_model_hier`)
+
+`HierDraftModelConfig(model=..., inner=...)` is `draft_model` with economize techniques attached to the draft LM,
+given as configurations or as the directory of an economize checkpoint trained on the draft LM. A weight technique
+(int4) makes each draft step cheaper. With a drafting technique (EAGLE-3, early exit) each cycle starts with an exact
+catch-up of the draft LM, which gives the first draft and the states the inner drafter observes, and the inner
+drafter gives the remaining drafts. The next catch-up recomputes every position after the last exact one, so a
+rejection leaves nothing in the draft LM's cache. Inner events are logged under `draft_model` (the draft LM's layers)
+or `draft_model.<module>` (a separate network). Tests: `tests/techniques/test_draft_model_hier.py`.
 
 ## PARD (`pard`)
 

@@ -104,7 +104,7 @@ backends and the techniques it combines with.
 Every method economize implements, the result we measured against the number its paper reports, and whether the result reproduces. Partial means the result lies outside a reasonable range of the paper's, with the reason next to the verdict. [Reproductions](https://thiggel.github.io/economize/reproductions/) holds each study.
 
 <!-- method-status:start -->
-65 methods: 16 reproduced, 5 partial, 44 not yet compared. Results read economize vs paper; the linked studies hold every number, the model, the hardware and the command.
+67 methods: 16 reproduced, 5 partial, 46 not yet compared. Results read economize vs paper; the linked studies hold every number, the model, the hardware and the command.
 
 **Drafting**
 
@@ -120,6 +120,7 @@ Every method economize implements, the result we measured against the number its
 | [DFlash](https://arxiv.org/abs/2602.06036) | [`dflash`](https://thiggel.github.io/economize/tutorials/dflash/) | — | ⚪ Not yet compared: No study against the paper's setting yet. |
 | [PARD](https://arxiv.org/abs/2504.18583) | [`pard`](https://thiggel.github.io/economize/tutorials/pard/) | — | ⚪ Not yet compared: No study against the paper's setting yet. |
 | [Draft model (speculative sampling)](https://arxiv.org/abs/2211.17192) | [`draft_model`](https://thiggel.github.io/economize/tutorials/draft_model/) | speedup 1.58× vs 1.52×, MAT 2.48 vs 2.28 (Vicuna-7B with vicuna-68m, Spec-Bench) (study [1](https://thiggel.github.io/economize/reproductions/#draft-model-vicuna-7b)) | ✅ Reproduced: economize drafts a fixed 5 tokens where the reference adapts the count, hence the higher MAT. |
+| [Draft model accelerated by economize techniques](https://arxiv.org/abs/2211.17192) | [`draft_model_hier`](https://thiggel.github.io/economize/tutorials/draft_model_hier/) | — | ⚪ Not yet compared: Lossless by construction; no paper number for a draft LM that drafts with its own drafter. |
 | [Draft model on another device](https://arxiv.org/abs/2211.17192) | [`placed_draft_model`](https://thiggel.github.io/economize/tutorials/placed_draft_model/) | — | ⚪ Not yet compared: Same numerics as the draft model; no paper number for the multi-GPU placement. |
 | [Gemma 4 assistant](https://ai.google.dev/gemma/docs/mtp/mtp) | [`gemma4_assistant`](https://thiggel.github.io/economize/tutorials/gemma4_assistant/) | — | ⚪ Not yet compared: No published acceptance numbers to compare with. |
 | [Vendor MTP heads (DeepSeek-V3, GLM-4.5, MiMo, Qwen3.5)](https://arxiv.org/abs/2412.19437) | [`vendor_mtp`](https://thiggel.github.io/economize/tutorials/vendor_mtp/) | — | ⚪ Not yet compared: Not yet run at the scale of the published models. |
@@ -145,6 +146,7 @@ Every method economize implements, the result we measured against the number its
 | Method | Technique | Result (economize vs paper) | Status |
 |---|---|---|---|
 | [Draft quantization (QSpec-style)](https://arxiv.org/abs/2410.11305) | [`draft_quant`](https://thiggel.github.io/economize/tutorials/draft_quant/) | — | ⚪ Not yet compared: Applied to other drafters; no single paper number for it. |
+| [Drafter-only 2:4 pruning](https://arxiv.org/abs/2104.08378) | [`draft_prune`](https://thiggel.github.io/economize/tutorials/draft_prune/) | — | ⚪ Not yet compared: Applied to other drafters; no single paper number for it. |
 
 **Dynamic depth**
 

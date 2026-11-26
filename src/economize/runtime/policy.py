@@ -14,11 +14,13 @@ from typing import TYPE_CHECKING, ClassVar, Protocol, TypeAlias
 
 import torch
 
+from ..errors import ConfigError
+
 if TYPE_CHECKING:
     from .context import LayerContext
 
 __all__ = ["STEP_FILL", "STEP_RUN", "STEP_SKIP", "Decision", "LayerAction", "LayerPolicy", "Route", "StepAction",
-           "StepOps"]
+           "StepBranch", "StepOps", "StepPlan"]
 
 
 class LayerAction(enum.Enum):
@@ -83,6 +85,33 @@ STEP_RUN = StepAction("run", runs=True)
 STEP_SKIP = StepAction("skip", runs=False)
 #: Skip the layer but write its K/V from the current state.
 STEP_FILL = StepAction("fill", runs=False, fills_kv=True)
+
+
+@dataclass(frozen=True)
+class StepBranch:
+    """A layer whose action a device-decided step chooses on the device (see :meth:`LayerPolicy.device_plan`).
+
+    The step runs ``then`` when the policy's flag ``flag`` (an entry of :meth:`LayerPolicy.device_flags`) is set at
+    that layer and ``otherwise`` when it is not. Under CUDA graphs the two actions become conditional graph nodes,
+    so the host neither reads the flag nor records a graph per outcome.
+
+    Attributes:
+        flag: Index into the policy's flag buffer.
+        then: The action when the flag is set.
+        otherwise: The action when it is not.
+    """
+
+    flag: int
+    then: StepAction
+    otherwise: StepAction
+
+    def __post_init__(self) -> None:
+        if self.then.emits_signal and self.otherwise.emits_signal:
+            raise ConfigError("at most one branch of a StepBranch may emit a signal")
+
+
+#: What a device-decided step does at one layer: a fixed action or a branch on a device flag.
+StepPlan: TypeAlias = StepAction | StepBranch
 
 
 class StepOps(Protocol):
@@ -172,3 +201,53 @@ class LayerPolicy(ABC):
     def end_step(self, counts: torch.Tensor) -> None:
         """Receive the step's counts, a host ``[L + 1, 3]`` long tensor whose row ``l`` holds whether the token
         entered layer ``l``, executed it, and had only its K/V filled."""
+
+    # ---- device-decided steps ----------------------------------------------------------------------------------
+    # A policy whose decisions are elementwise functions of tensors (a router score against a threshold, an exit
+    # confidence against a threshold) can decide on the device, so a step records into one CUDA graph and never
+    # synchronizes before its end. Per step the engine calls :meth:`begin_step`, then :meth:`device_plan` and
+    # :meth:`device_probes` for every layer on the host; the step is recorded once per resulting plan. In the
+    # recorded step :meth:`device_begin` runs first; :meth:`device_decide` runs before every layer for which
+    # :meth:`device_probes` is true and writes flags; a :class:`StepBranch` runs one of its two actions through
+    # :meth:`step_op` depending on its flag, and the signal of an action with ``emits_signal`` goes to
+    # :meth:`device_signal` (inside the branch, on the device). :meth:`end_device_step` receives the counts and the
+    # final flags, read with the branches taken in one synchronization at the end of the step.
+    # Such a step must give what the host-decided step interface gives.
+
+    #: Whether the policy implements the device-decided step interface (it also implements the step interface).
+    supports_device_steps: ClassVar[bool] = False
+
+    def device_plan(self, index: int) -> StepPlan:
+        """The action or branch at layer ``index`` of the current device-decided step (default: :meth:`planned`,
+        which must not need a probe or a signal)."""
+        action = self.planned(index)
+        if action is None or action.emits_signal:
+            raise NotImplementedError(f"{type(self).__name__} needs a probe or a signal at layer {index}; it must "
+                                      "override device_plan")
+        return action
+
+    def device_probes(self, index: int) -> bool:
+        """Whether :meth:`device_decide` runs before layer ``index`` in the current step (default: never)."""
+        return False
+
+    def device_flags(self, device: torch.device) -> torch.Tensor:
+        """The policy's 1-D bool flag buffer on ``device`` that :class:`StepBranch` flags index. It must stay the
+        same tensor across steps (recorded graphs read it); the engine first asks for it outside graph capture."""
+        raise NotImplementedError(f"{type(self).__name__} has no device flags")
+
+    def device_begin(self, device: torch.device) -> None:
+        """Recorded at the start of every device-decided step (reset per-step flags here)."""
+
+    def device_decide(self, index: int, hidden: torch.Tensor) -> None:
+        """Recorded before layer ``index``: write the flags that the following branches read, from the layer's input
+        ``hidden`` ``[1, 1, d]``, without host synchronization."""
+        raise NotImplementedError(f"{type(self).__name__} decides nothing on the device")
+
+    def device_signal(self, index: int, action: StepAction, signal: torch.Tensor) -> None:
+        """Recorded after an action with ``emits_signal``: update the flags from the one-element ``signal``."""
+        raise NotImplementedError(f"{type(self).__name__} reads no signal on the device")
+
+    def end_device_step(self, counts: torch.Tensor, flags: torch.Tensor | None) -> None:
+        """Receive the counts of a device-decided step (as in :meth:`end_step`) and a host copy of its flags at the
+        end of the step (``None`` when the step read no flag). Default: :meth:`end_step`."""
+        self.end_step(counts)

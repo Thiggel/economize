@@ -142,6 +142,7 @@ _REFUSALS: dict[str, tuple[Role, str]] = {
                               "drafts with the target itself on retrieved chunks of its KV cache"),
     "frspec": (Role.DRAFT_OPTION, "mlx_lm has no reduced draft vocabulary"),
     "draft_quant": (Role.DRAFT_OPTION, "quantize the draft LM itself (economize.apply(draft, QuantConfig(...)))"),
+    "draft_prune": (Role.DRAFT_OPTION, "MLX has no 2:4 sparse kernels; mlx_lm runs the draft model it is given dense"),
     "kv_fp8": (Role.KV_CACHE, "MLX has no fp8 KV cache (its --kv-bits cache is integer, per token)"),
     "teal": (Role.FORWARD, "MLX has no activation-sparse kernels"),
 }

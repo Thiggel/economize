@@ -185,6 +185,7 @@ class LoRADropPolicy(DepthPolicy):
 
     # ---- steps: the schedule is known on the host; anchors live in fixed buffers -----------------------------
     supports_steps: ClassVar[bool] = True
+    supports_device_steps: ClassVar[bool] = True  # a host plan per step, no probe
 
     def start_step(self, generated: int) -> None:
         self._full_step = generated % self.technique.config.period == 0

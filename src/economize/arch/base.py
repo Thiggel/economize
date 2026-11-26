@@ -22,7 +22,7 @@ import contextlib
 import copy
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, TypeVar, cast
 
 import torch
@@ -103,6 +103,18 @@ class _CaptureCache:
     def update(self, key: torch.Tensor, value: torch.Tensor, layer_idx: int, *args: object, **kwargs: object) -> tuple:
         self.key, self.value, self.layer_idx = key, value, layer_idx
         raise _KVCaptured
+
+
+class _NoQuery(nn.Module):
+    """Stands in for a query projection during :meth:`ArchAdapter.kv_projection`: zeros of its output width, which
+    the aborted layer never reads past its K/V."""
+
+    def __init__(self, out_features: int) -> None:
+        super().__init__()
+        self.out_features = out_features
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        return hidden.new_zeros(*hidden.shape[:-1], self.out_features)
 
 
 class ArchAdapter(ABC):
@@ -431,7 +443,8 @@ class ArchAdapter(ABC):
         """The K/V ``layer`` would write for ``hidden`` ``[B, S, d]``, without running its attention or MLP.
 
         The default calls the layer with a stand-in cache that records K/V and aborts the layer, which reproduces
-        the family's norms, projections and rotary embedding exactly at the cost of the query projection.
+        the family's norms, projections and rotary embedding exactly. The query projection is skipped where it is a
+        plain linear layer (:meth:`_query_skipped`).
         """
         _, key, value = self._capture_kv(index, layer, hidden, ctx)
         return key, value
@@ -457,11 +470,31 @@ class ArchAdapter(ABC):
         """``(cache layer index, K, V)`` that ``layer`` writes for ``hidden``, its attention and MLP not run."""
         capture = _CaptureCache()
         args, kwargs = self.layer_inputs(index, hidden, ctx, capture, None)
-        with contextlib.suppress(_KVCaptured):
+        with self._query_skipped(index, layer), contextlib.suppress(_KVCaptured):
             layer(hidden, *args, **kwargs)
         if capture.key is None or capture.value is None or capture.layer_idx is None:
             raise UnsupportedModelError(f"layer {index} did not write K/V through past_key_values.update")
         return capture.layer_idx, capture.key, capture.value
+
+    @contextlib.contextmanager
+    def _query_skipped(self, index: int, layer: DecoderLayer) -> Iterator[None]:
+        """Replace the query projection of layer ``index`` by :class:`_NoQuery` while only its K/V are wanted.
+
+        The K/V capture aborts the layer before the query is used, so the projection's weight read (about half of a
+        skipped layer's K/V fill in a memory-bound decoding step) buys nothing. Only an attention whose
+        ``q_proj`` is a plain :class:`~torch.nn.Linear` of ``layer`` is changed; fused or latent query projections
+        and wrapped ones (adapters, quantized linears) run as they are.
+        """
+        attention = self.attention_module(index) if layer is self.layer(index) else None
+        proj = getattr(attention, "q_proj", None)
+        if attention is None or type(proj) is not nn.Linear:
+            yield
+            return
+        attention.q_proj = _NoQuery(proj.out_features)
+        try:
+            yield
+        finally:
+            attention.q_proj = proj
 
     # ---- LogitHead ---------------------------------------------------------------------------------------------------
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:

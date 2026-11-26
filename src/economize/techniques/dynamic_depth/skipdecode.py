@@ -112,6 +112,7 @@ class SkipDecodePolicy(DepthPolicy):
         self.budget = active
 
     supports_steps: ClassVar[bool] = True
+    supports_device_steps: ClassVar[bool] = True  # a host plan per step, no probe
 
     def start_step(self, generated: int) -> None:
         self._step_budget = int(self.technique.config.active_layers(torch.tensor(generated), self.num_layers))

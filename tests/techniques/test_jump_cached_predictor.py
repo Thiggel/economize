@@ -38,6 +38,9 @@ VARIANTS = {
     "depth2_mixer_lora": {**BLOCK, "predictor_layers": 2, "extra_source_layers": (1, 3), "adaptation": "lora",
                           "lora_rank": 4},
     "depth2_u_is_m": {**BLOCK, "target_layer": 3, "source_layer": 3, "predictor_layers": 2},
+    # m = u = r: no base layer on the jump path, the block predictor alone drafts the state (EAGLE's corner)
+    "empty_window_last": {**BLOCK, "target_layer": 6, "source_layer": 6},
+    "empty_window_readout": {**BLOCK, "target_layer": 4, "source_layer": 4, "exit_layer": 4, "predictor_layers": 2},
 }
 
 
@@ -211,7 +214,7 @@ def test_ragged_batch_decodes_like_single_rows(variant: str, lossless: bool) -> 
         assert together == [reference_greedy(model.base_model, p, MAX_NEW).tolist() for p in prompts]
 
 
-@pytest.mark.parametrize("variant", ["depth1", "depth2", "depth3_linear_readout"])
+@pytest.mark.parametrize("variant", ["depth1", "depth2", "depth3_linear_readout", "empty_window_last", "empty_window_readout"])
 @pytest.mark.parametrize("cycle", [3, 5])
 def test_lossy_drafts_are_the_rollout_of_the_generated_sequence(variant: str, cycle: int) -> None:
     """A lossy decode with cycle length ``N`` drafts what the teacher-forced rollout of the generated sequence
@@ -231,7 +234,7 @@ def test_lossy_drafts_are_the_rollout_of_the_generated_sequence(variant: str, cy
         assert step.argmax(-1)[0].tolist() == ids[0, starts + k + 1].tolist(), f"step {k}"
 
 
-@pytest.mark.parametrize("variant", ["depth2", "depth2_mixer_lora"])
+@pytest.mark.parametrize("variant", ["depth2", "depth2_mixer_lora", "empty_window_readout"])
 def test_save_load_round_trip_decodes_the_same(tmp_path, variant: str) -> None:
     model = _model(**VARIANTS[variant])
     config = DecodeConfig(cycle_length=4, lossless=False)

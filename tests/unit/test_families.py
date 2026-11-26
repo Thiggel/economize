@@ -135,6 +135,48 @@ def test_head_geometry_matches_attention_modules(family: str) -> None:
         assert checked > 0  # fused (phi3) and latent (deepseek_v3) projections have nothing to compare against
 
 
+@pytest.mark.parametrize("family", sorted(FAMILY_MODELS))
+@torch.no_grad()
+def test_kv_projection_without_query_matches_the_layer(family: str) -> None:
+    """Skipping the query projection in :meth:`ArchAdapter.kv_projection` leaves the K/V of every layer that
+    projects its own exactly as they are with the projection run."""
+    reason = family_skip_reason(family)
+    if reason is not None:
+        pytest.skip(reason)
+    from contextlib import nullcontext
+
+    from economize.arch import StateKind
+
+    adapter = adapter_for(make_family_model(family))
+    runner = LayerRunner(adapter)
+    cache = runner.new_cache(capacity=16, batch_size=1)
+    positions = torch.arange(3)[None]
+    ctx = runner.context(cache, positions, None)
+    runner.embed(torch.tensor([[5, 6, 7]]), ctx)
+    hidden = torch.randn(1, 3, adapter.hidden_size, generator=torch.Generator().manual_seed(0))
+    checked = 0
+    for index in range(1, adapter.num_layers + 1):
+        if adapter.state_kind(index) is not StateKind.KV or adapter.kv_source(index) != index:
+            continue
+        layer = adapter.layer(index)
+        proj = getattr(adapter.attention_module(index), "q_proj", None)
+        calls: list[int] = []
+        handle = proj.register_forward_hook(lambda *_: calls.append(1)) if isinstance(proj, nn.Module) else None
+        key, value = adapter.kv_projection(index, layer, hidden, ctx)
+        if handle is not None:
+            handle.remove()
+            assert not calls or type(proj) is not nn.Linear, f"layer {index} ran its query projection"
+        adapter._query_skipped = lambda *_: nullcontext()  # type: ignore[method-assign]
+        try:
+            ref_key, ref_value = adapter.kv_projection(index, layer, hidden, ctx)
+        finally:
+            del adapter._query_skipped
+        torch.testing.assert_close(key, ref_key, atol=0, rtol=0)
+        torch.testing.assert_close(value, ref_value, atol=0, rtol=0)
+        checked += 1
+    assert checked > 0 or not any(adapter.state_kind(i) is StateKind.KV for i in range(1, adapter.num_layers + 1))
+
+
 class _HeterogeneousConfig:
     """Stands in for a transformers >= 5.17 heterogeneous config: per-layer attributes refuse plain reads."""
 

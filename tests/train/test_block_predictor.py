@@ -155,7 +155,9 @@ def test_block_predictor_decodes_but_export_refuses_it(prompt) -> None:
     assert model.decode(prompt, 4, decoding=DecodeConfig(cycle_length=1)).tokens.numel() == 4
 
 
-def test_fit_trains_the_block_predictor_in_bfloat16(tmp_path) -> None:
+@pytest.mark.parametrize("layers", [(2, 4, 5), (6, 6, 6)], ids=["window", "empty_window"])
+def test_fit_trains_the_block_predictor_in_bfloat16(tmp_path, layers: tuple[int, int, int]) -> None:
+    """Also at m = u = r = L, where the jump path runs no base layer and only the predictor trains."""
     import math
 
     from economize.techniques.jump import JumpRollout
@@ -163,7 +165,8 @@ def test_fit_trains_the_block_predictor_in_bfloat16(tmp_path) -> None:
 
     rows = torch.randint(0, VOCAB, (16, 32), generator=torch.Generator().manual_seed(3))
     torch.manual_seed(0)
-    config = JumpConfig(target_layer=2, source_layer=4, exit_layer=5, adaptation="full", copy_dtype="model",
+    m, u, r = layers
+    config = JumpConfig(target_layer=m, source_layer=u, exit_layer=r, adaptation="full", copy_dtype="model",
                         predictor="block", predictor_heads=4)
     model = economize.apply(make_tiny_model().bfloat16(), config)
     predictor = model.techniques["jump"].predictor
