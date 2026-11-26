@@ -17,6 +17,15 @@ replays a handful of graphs and synchronizes once per probe or signal. Skipped l
 segments share one *prelude* graph per step that embeds the token and builds every attention mask, rotary table and
 position-id tensor the layers read; the segments read these buffers, so they do not depend on the step's position.
 
+A policy whose decisions are elementwise functions of tensors (:attr:`~economize.runtime.LayerPolicy.
+supports_device_steps`: router scores against a threshold, an exit confidence against a threshold) decides on the
+device instead. The host then knows only the *shape* of the step (:meth:`~economize.runtime.LayerPolicy.device_plan`:
+a fixed action per layer, or a :class:`~economize.runtime.StepBranch` on a device flag), and the whole step, prelude
+excluded, is one graph per shape. A branch is a CUDA graph conditional node (two ``if`` nodes on the flag and its
+negation), so a layer that is skipped costs the decision kernels and nothing else, and the step synchronizes once at
+its end to read which branches were taken (for the policy's statistics). Without conditional nodes (torch builds
+that lack them) the host-decided steps run instead.
+
 Without graphs (a CPU model, or a split one) the same host loop runs eagerly, which is how the tests compare the
 steps with the eager path. With the decoder's :class:`~economize.decoding.DecodeGraphs` the graphs share its memory
 pool and are dropped with its other graphs whenever the static cache is rebuilt.
@@ -24,14 +33,15 @@ pool and are dropped with its other graphs whenever the static cache is rebuilt.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 
 from ..errors import ConfigError
-from ..runtime import ExactPass, LayerContext, LayerPolicy, LayerRunner, StepAction, phase
+from ..runtime import ExactPass, LayerContext, LayerPolicy, LayerRunner, StepAction, StepBranch, StepPlan, phase
 from ..runtime.graphs import StaticStep, capture
 from .passes import Pass
 from .protocols import Draft
@@ -47,7 +57,41 @@ __all__ = ["DepthSteps"]
 
 #: A segment: the ``(layer, action)`` pairs it runs, the layer it probes at its end (or ``None``) and whether it
 #: ends with the LM head (else with the signal of its last action).
-_Key = tuple[tuple[tuple[int, StepAction], ...], int | None, bool]
+_SegmentKey = tuple[tuple[tuple[int, StepAction], ...], int | None, bool]
+#: A device-decided step: per layer, its index, whether the policy decides before it, and its action or branch.
+_DevicePlan = tuple[tuple[int, bool, StepPlan], ...]
+_Key = _SegmentKey | tuple[str, _DevicePlan]
+
+
+def conditional_graphs() -> bool:
+    """Whether this torch build records CUDA graph conditional nodes (``if`` nodes on a device flag)."""
+    return hasattr(torch.cuda.CUDAGraph, "begin_capture_to_if_node") and hasattr(
+        torch.cuda.CUDAGraph, "get_currently_capturing_graph")
+
+
+@contextmanager
+def _recorded_if(pred: torch.Tensor) -> Iterator[None]:
+    """Record the body into an ``if`` node of the graph being captured: it runs at replay when ``pred`` (a 0-dim
+    bool CUDA tensor) holds."""
+    graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+    graph.begin_capture_to_if_node(pred)
+    try:
+        yield
+    finally:
+        graph.end_capture_to_conditional_node()
+
+
+def _branch(pred: torch.Tensor, then: Callable[[], None], otherwise: Callable[[], None]) -> None:
+    """Run ``then`` if ``pred`` holds, else ``otherwise``: as two conditional nodes under graph capture, eagerly
+    (reading ``pred`` on the host) otherwise. ``then`` must not write ``pred``."""
+    if pred.device.type != "cuda" or not torch.cuda.is_current_stream_capturing():
+        (then if bool(pred) else otherwise)()
+        return
+    negated = torch.logical_not(pred)  # before ``then``, which may change the flag ``pred`` was copied from
+    with _recorded_if(pred):
+        then()
+    with _recorded_if(negated):
+        otherwise()
 
 
 class _LayerOps:
@@ -78,10 +122,13 @@ class DepthSteps:
             :meth:`~economize.runtime.LayerRunner.run` (a draft view's layer copies).
         head: Turns the output of the last layer ``[1, 1, d]`` into what a step returns (default: the model's
             float logits ``[1, 1, V]``); a drafter passes its own head (``[1, V]`` draft logits).
+        device_decisions: Let a policy that supports it decide on the device (one graph and one synchronization
+            per step); ``False`` keeps the host-decided steps.
 
     Attributes:
         graphed: Whether the steps are recorded as CUDA graphs (``graphs`` given and the model on a CUDA device;
             else the same steps run eagerly, on the decoder's static cache if it has one).
+        device: Whether the steps are device-decided (see the module docstring).
         pool: Memory pool of the step graphs (set by the decoder's :class:`~economize.runtime.GraphPool`).
     """
 
@@ -93,6 +140,7 @@ class DepthSteps:
         *,
         overrides: Mapping[int, nn.Module] | None = None,
         head: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        device_decisions: bool = True,
     ) -> None:
         if not policy.supports_steps:
             raise ConfigError(f"{type(policy).__name__} does not implement the step interface")
@@ -101,6 +149,9 @@ class DepthSteps:
         self.head = head
         self.graphed = graphs is not None and runner.adapter.device.type == "cuda"
         self.num_layers = runner.adapter.num_layers
+        self.device = (device_decisions and policy.supports_device_steps
+                       and (not self.graphed or conditional_graphs()))
+        self._taken: torch.Tensor | None = None
         self.pool: _POOL_HANDLE | None = None
         self._segments: dict[_Key, tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
         self._prelude: torch.cuda.CUDAGraph | None = None
@@ -155,21 +206,47 @@ class DepthSteps:
         if self.graphs is not None:
             self.graphs._check_state()  # may drop the graphs (reset)
         self._begin(cache, token, position)
+        if self.device:
+            return self._run_device()
         pending: list[tuple[int, StepAction]] = []
         for index in range(1, num_layers + 1):
             action = policy.planned(index)
             if action is None:
-                value = self._segment((tuple(pending), index, False))
+                value = self._graph((tuple(pending), index, False))
                 pending = []
                 action = policy.after_probe(index, tuple(float(v) for v in value.tolist()))
             pending.append((index, action))
             counts[index] = (1, int(action.runs), int(action.fills_kv and not action.runs))
             if action.emits_signal:
-                signal = self._segment((tuple(pending), None, False))
+                signal = self._graph((tuple(pending), None, False))
                 pending = []
                 policy.after_op(index, action, float(signal.item()))
-        output = self._segment((tuple(pending), None, True))
+        output = self._graph((tuple(pending), None, True))
         policy.end_step(torch.tensor(counts, dtype=torch.long))
+        return output
+
+    def _run_device(self) -> torch.Tensor:
+        """A device-decided step (after :meth:`_begin`): one graph per plan, one synchronization at its end."""
+        policy, num_layers = self.policy, self.num_layers
+        plan: _DevicePlan = tuple((index, policy.device_probes(index), policy.device_plan(index))
+                                  for index in range(1, num_layers + 1))
+        reads_flags = any(probes or isinstance(item, StepBranch) or item.emits_signal for _, probes, item in plan)
+        device = self.runner.adapter.device
+        flags = policy.device_flags(device) if reads_flags else None  # allocated outside capture
+        if self._taken is None or self._taken.device != device:
+            self._taken = torch.zeros(num_layers + 1, dtype=torch.bool, device=device)
+        output = self._graph(("device", plan))
+        host_flags: torch.Tensor | None = None
+        taken: list[bool] = []
+        if flags is not None:  # the step's only synchronization
+            both = torch.cat([self._taken, flags]).cpu()
+            taken, host_flags = both[:num_layers + 1].tolist(), both[num_layers + 1:]
+        counts = [(0, 0, 0)] * (num_layers + 1)
+        for index, _, item in plan:
+            if isinstance(item, StepBranch):  # a branch implies reads_flags, so taken was read
+                item = item.then if taken[index] else item.otherwise
+            counts[index] = (1, int(item.runs), int(item.fills_kv and not item.runs))
+        policy.end_device_step(torch.tensor(counts, dtype=torch.long), host_flags)
         return output
 
     def _begin(self, cache: KVCache, token: torch.Tensor, position: int) -> None:
@@ -212,26 +289,74 @@ class DepthSteps:
         assert ctx is not None
         return len(ctx._masks), len(ctx._rotary), len(ctx._position_ids)
 
-    def _segment(self, key: _Key) -> torch.Tensor:
-        """Run the segment ``key`` and return its probe value, signal or float logits."""
+    def _graph(self, key: _Key) -> torch.Tensor:
+        """Run the segment or device-decided step ``key`` and return its probe value, signal or head output."""
         if not self.graphed:
-            return self._segment_body(key)
+            return self._body(key)
         recorded = self._segments.get(key)
         if recorded is not None:
             recorded[0].replay()
             return recorded[1]
         device = self.runner.adapter.device
         assert self._positions is not None
-        output = StaticStep._side_stream(lambda _: self._segment_body(key), self._positions)  # the step's own run
+        output = StaticStep._side_stream(lambda _: self._body(key), self._positions)  # the step's own run
         graph = torch.cuda.CUDAGraph()
-        static = capture(graph, lambda: self._segment_body(key), device, pool=self.pool)
+        static = capture(graph, lambda: self._body(key), device, pool=self.pool)
         if self._memo_sizes() != self._memo:
             raise RuntimeError("a layer read a context buffer the step prelude did not build; it would go stale "
                                "in the recorded graphs")
         self._segments[key] = (graph, static)
         return output
 
-    def _segment_body(self, key: _Key) -> torch.Tensor:
+    def _body(self, key: _Key) -> torch.Tensor:
+        if key[0] == "device":
+            return self._device_body(key[1])  # type: ignore[arg-type]
+        return self._segment_body(key)  # type: ignore[arg-type]
+
+    def _head(self, x: torch.Tensor) -> torch.Tensor:
+        return self.runner.logits(x).float() if self.head is None else self.head(x)
+
+    def _device_body(self, plan: _DevicePlan) -> torch.Tensor:
+        """The layers and head of a device-decided step. Branches read and write the step's hidden buffer in place,
+        so both of their actions leave the state where the next layer reads it."""
+        policy, ctx, hidden, taken = self.policy, self._ctx, self._hidden, self._taken
+        assert ctx is not None and hidden is not None and taken is not None
+        layer_ops = _LayerOps(self.runner, ctx, self.overrides)
+        device = hidden.device
+
+        def apply(index: int, action: StepAction, x: torch.Tensor) -> torch.Tensor:
+            out, signal = policy.step_op(index, action, x, layer_ops)
+            if signal is not None:
+                policy.device_signal(index, action, signal)
+            return out
+
+        def into_hidden(index: int, action: StepAction) -> Callable[[], None]:
+            def run() -> None:
+                out = apply(index, action, hidden)
+                if out is not hidden:
+                    hidden.copy_(out)
+            return run
+
+        x = hidden
+        with ctx.cache.writing_at(ctx.slots):
+            policy.device_begin(device)
+            for index, probes, item in plan:
+                if probes:
+                    policy.device_decide(index, x)
+                if isinstance(item, StepBranch):
+                    if x is not hidden:
+                        hidden.copy_(x)
+                        x = hidden
+                    taken[index:index + 1].copy_(policy.device_flags(device)[item.flag:item.flag + 1])
+                    _branch(taken[index], into_hidden(index, item.then), into_hidden(index, item.otherwise))
+                else:
+                    x = apply(index, item, x)
+            out = self._head(x)
+            if x is not hidden:
+                hidden.copy_(x)
+        return out
+
+    def _segment_body(self, key: _SegmentKey) -> torch.Tensor:
         ops, probe, logits = key
         ctx, hidden = self._ctx, self._hidden
         assert ctx is not None and hidden is not None
@@ -244,7 +369,7 @@ class DepthSteps:
             if probe is not None:
                 out = self.policy.probe(probe, x)
             elif logits:
-                out = self.runner.logits(x).float() if self.head is None else self.head(x)
+                out = self._head(x)
             else:
                 assert signal is not None, "a segment that ends without probe or logits ends with a signal"
                 out = signal

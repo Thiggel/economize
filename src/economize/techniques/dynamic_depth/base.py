@@ -49,7 +49,9 @@ from ...runtime.policy import (
     LayerPolicy,
     Route,
     StepAction,
+    StepBranch,
     StepOps,
+    StepPlan,
 )
 from ...validation import check_choice, check_layers, check_number
 
@@ -415,6 +417,7 @@ class DepthPolicy(LayerPolicy):
         self._step_active = True
         self._step_prompt_end: int | None = None  # host copies for the step interface, read once per generation
         self._step_row: int | None = None
+        self._device_flags: torch.Tensor | None = None  # flags of device-decided steps (read by recorded graphs)
 
     # ---- the LayerPolicy interface -------------------------------------------------------------------------
     def decide(self, index: int, hidden: torch.Tensor, ctx: LayerContext) -> Decision:
@@ -511,6 +514,14 @@ class DepthPolicy(LayerPolicy):
             ids = self.row_ids(1)
             self._step_row = int(ids[0]) if ids is not None else -1
         self.meter.record_table(str(current_phase()), counts, self._step_row if self._step_row >= 0 else None)
+
+    def device_flags(self, device: torch.device) -> torch.Tensor:
+        """One flag per layer (index ``l`` for layer ``l``; subclasses may use index 0 for a step-wide flag),
+        allocated on first use and kept across generations."""
+        flags = self._device_flags
+        if flags is None or flags.device != device:
+            flags = self._device_flags = torch.ones(self.num_layers + 1, dtype=torch.bool, device=device)
+        return flags
 
     def start_step(self, generated: int) -> None:
         """Start the decode step of the ``generated``-th generated token (``0``: the first), in a phase the policy
@@ -692,6 +703,26 @@ class ScoredDepthPolicy(DepthPolicy):
     def step_skip_state(self, index: int, x: torch.Tensor, score: torch.Tensor) -> torch.Tensor:
         """The state a skipped token passes on in a step (what :meth:`combine` gives with ``out == x``)."""
         return self.combine(index, x, x, score, None)
+
+    # ---- device-decided steps: the group's first layer writes one flag per member; each member branches on it ---
+    supports_device_steps: ClassVar[bool] = True
+
+    def device_probes(self, index: int) -> bool:
+        return self._step_active and self.scored(index) and (self.decision_group == 1 or index in self.groups())
+
+    def device_plan(self, index: int) -> StepPlan:
+        if not self._step_active or not self.scored(index):
+            return STEP_RUN
+        return StepBranch(index, _SCORED_RUN, _SCORED_FILL if self.fill_kv else _SCORED_SKIP)
+
+    def device_decide(self, index: int, hidden: torch.Tensor) -> None:
+        members = self.groups()[index] if self.decision_group != 1 else (index,)
+        values = self.probe(index, hidden)  # fp32, as the host-decided steps read them
+        flags = self.device_flags(hidden.device)
+        valid = torch.ones(1, 1, dtype=torch.bool, device=hidden.device)
+        for position, member in enumerate(members):
+            flags[member : member + 1].copy_(self.select(member, values[position:position + 1].view(1, 1), valid)
+                                             .view(1))
 
     def choose(self, index: int, hidden: torch.Tensor, ctx: LayerContext) -> torch.Tensor | None:
         score = self.score(index, hidden)

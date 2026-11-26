@@ -51,7 +51,9 @@ from .base import (
     DepthTechnique,
     ScalarScore,
     StepAction,
+    StepBranch,
     StepOps,
+    StepPlan,
     valid_mask,
 )
 
@@ -223,6 +225,7 @@ class CalmPolicy(DepthPolicy):
         self._threshold: torch.Tensor | None = None
         self._step_threshold = 0.0
         self._step_exited = False
+        self._device_threshold: torch.Tensor | None = None  # [1] fp32, the threshold of the current step
 
     # ---- steps: one confidence read per measured layer; after the exit every layer only fills its K/V --------
     supports_steps: ClassVar[bool] = True
@@ -230,6 +233,8 @@ class CalmPolicy(DepthPolicy):
     def start_step(self, generated: int) -> None:
         self._step_threshold = float(self.technique.config.threshold_at(torch.tensor([generated]))[0])
         self._step_exited = False
+        if self._device_threshold is not None:
+            self._device_threshold.fill_(self._step_threshold)
 
     def plan(self, index: int) -> StepAction:
         if self._step_exited:
@@ -249,6 +254,46 @@ class CalmPolicy(DepthPolicy):
         if signal > self._step_threshold:
             self._step_exited = True
             self.meter.add("exits", 1)
+
+    # ---- device-decided steps: flag 0 says the token is still live; layers after the first measured one branch on
+    # it, and each measure clears it when the confidence exceeds the step's threshold -----------------------------
+    supports_device_steps: ClassVar[bool] = True
+
+    def device_plan(self, index: int) -> StepPlan:
+        action = self.planned(index)
+        if not self._step_active or index <= self._first_measured():
+            return action
+        return StepBranch(0, action, STEP_FILL if self.fill_kv else STEP_SKIP)
+
+    def device_flags(self, device: torch.device) -> torch.Tensor:
+        flags = super().device_flags(device)
+        if self._device_threshold is None or self._device_threshold.device != device:
+            self._device_threshold = torch.full((1,), self._step_threshold, dtype=torch.float32, device=device)
+        return flags
+
+    def device_begin(self, device: torch.device) -> None:
+        self.device_flags(device)[:1].fill_(True)
+
+    def device_signal(self, index: int, action: StepAction, signal: torch.Tensor) -> None:
+        flags = self.device_flags(signal.device)
+        assert self._device_threshold is not None
+        flags[:1].logical_and_(torch.logical_not(signal.view(1) > self._device_threshold))
+
+    def end_device_step(self, counts: torch.Tensor, flags: torch.Tensor | None) -> None:
+        if self._step_active:  # what after_op counts on the host: one confidence per measure, one exit at most
+            config = self.technique.config
+            if self.measure.head_calls:
+                for index in range(1, self.num_layers + 1):
+                    if counts[index, 1] and config.measures(index, self.num_layers):
+                        self.meter.add("confidence_head_tokens", 1)
+            if flags is not None and not bool(flags[0]):
+                self.meter.add("exits", 1)
+        self.end_step(counts)
+
+    def _first_measured(self) -> int:
+        config = self.technique.config
+        return next((i for i in range(1, self.num_layers + 1) if config.measures(i, self.num_layers)),
+                    self.num_layers)
 
     def begin_pass(self, hidden: torch.Tensor, ctx: LayerContext) -> None:
         self.exited = torch.zeros(hidden.shape[:2], dtype=torch.bool, device=hidden.device)
