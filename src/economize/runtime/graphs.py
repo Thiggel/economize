@@ -92,7 +92,11 @@ class StaticStep:
 
     Args:
         fn: The step. Positional tensor arguments only; everything else goes into the closure.
-        warmup: Eager calls per signature before capture (lazy allocations happen here).
+        warmup: Eager calls per signature before capture (lazy allocations happen here). They run on the current
+            stream. On a side stream, the caching allocator could hand the memory of a warm-up output back to that
+            stream's work while the current stream still read it: KnapSpec, which warms up a step per new skip set
+            in the middle of a generation, died on Gemma 4 with an illegal memory access that CUDA_LAUNCH_BLOCKING
+            hid.
         enabled: ``False`` always runs ``fn`` eagerly (debugging, CPU).
         pool: Memory pool shared with other graphs (``torch.cuda.graph_pool_handle()``).
     """
@@ -118,11 +122,18 @@ class StaticStep:
         calls = self._calls.get(key, 0)
         self._calls[key] = calls + 1
         if calls < self.warmup:
-            return self._side_stream(self.fn, *inputs)
+            return self.fn(*inputs)
         return self._capture(key, inputs)
 
     def reset(self) -> None:
-        """Drop every captured graph (after the wrapped function's persistent state was reallocated)."""
+        """Drop every captured graph (after the wrapped function's persistent state was reallocated).
+
+        The devices of the graphs are synchronized first: the decoding loop does not wait for every replay, and no
+        replay may still run when its graph and memory pool are destroyed (KnapSpec evicts skip-set graphs in the
+        middle of a generation).
+        """
+        for device in {captured.inputs[0].device for captured in self._graphs.values()}:
+            torch.cuda.synchronize(device)
         self._graphs.clear()
         self._calls.clear()
 
@@ -136,15 +147,6 @@ class StaticStep:
         output = capture(graph, lambda: self.fn(*static), inputs[0].device, pool=self.pool)
         self._graphs[key] = _Captured(graph, static, output)
         graph.replay()
-        return output
-
-    @staticmethod
-    def _side_stream(fn: Callable[..., Any], *inputs: torch.Tensor) -> Any:
-        stream = torch.cuda.Stream(inputs[0].device)
-        stream.wait_stream(torch.cuda.current_stream(inputs[0].device))
-        with torch.cuda.stream(stream):
-            output = fn(*inputs)
-        torch.cuda.current_stream(inputs[0].device).wait_stream(stream)
         return output
 
 

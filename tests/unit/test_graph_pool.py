@@ -124,3 +124,33 @@ def test_capture_turns_the_collector_off_and_syncs(monkeypatch, fail: bool) -> N
     assert log[0] == ("sync",) and ("pool", 7, "global") in log
     assert ("enter", False) in log and ("exit", False) in log
     assert (log[-1] == ("sync",)) == fail
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_warmup_runs_on_the_current_stream_and_reset_waits_for_replays() -> None:
+    """Warm-up calls run on the caller's stream (a side stream let the allocator reuse a warm-up output under the
+    caller's kernels: KnapSpec on Gemma 4 died with an illegal memory access), and :meth:`StaticStep.reset`
+    synchronizes the device before it destroys graphs that may still replay."""
+    from economize.runtime import StaticStep
+
+    streams: list[torch.cuda.Stream] = []
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        streams.append(torch.cuda.current_stream())
+        return x * 2
+
+    step = StaticStep(fn, warmup=2)
+    x = torch.ones(4, device="cuda")
+    for _ in range(4):
+        torch.testing.assert_close(step(x), x * 2)
+    assert step.num_graphs == 1
+    assert streams[:2] == [torch.cuda.current_stream()] * 2, "a warm-up call ran on another stream"
+    synced: list[torch.device] = []
+    real = torch.cuda.synchronize
+    torch.cuda.synchronize = lambda device=None: (synced.append(device), real(device))[1]
+    try:
+        step.reset()
+    finally:
+        torch.cuda.synchronize = real
+    assert synced and step.num_graphs == 0
