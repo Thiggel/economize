@@ -161,10 +161,14 @@ class HadacoreHadamardKernel(HadamardKernel):
     It transforms the last dimension with the normalized Sylvester matrix, the transform vLLM's compressed-tensors
     ``HadamardTransform`` applies; blocks are separated by a reshape. Blocks below 64 come out wrong and blocks above
     32768 are refused (vLLM 0.30), and ``inplace=False`` returns garbage, so the kernel runs in place on a copy.
+    The kernel also returns garbage unless the copy holds a multiple of 256 elements (one row of 64 or 128 at a
+    decode step does not), so the copy is padded with zero rows up to that size.
     """
 
     module: ClassVar[_HadacoreOps | None] = None
     blocks: ClassVar[tuple[int, int]] = (64, 32768)
+    #: The element count the kernel's input must be a multiple of.
+    granule: ClassVar[int] = 256
 
     def available(self, x: Tensor, block: int) -> bool:
         low, high = self.blocks
@@ -184,10 +188,14 @@ class HadacoreHadamardKernel(HadamardKernel):
         if not self.available(x, block):
             raise ConfigError(f"the hadacore kernel needs a CUDA fp16 / bf16 tensor, a block in {self.blocks} and "
                               "vLLM's compiled ops")
-        out = x.reshape(-1, block).clone()
+        rows = x.reshape(-1, block)
+        group = max(1, self.granule // block)
+        padded = -(-rows.shape[0] // group) * group
+        out = rows.new_zeros(padded, block)
+        out[: rows.shape[0]] = rows
         assert HadacoreHadamardKernel.module is not None  # set by available()
         HadacoreHadamardKernel.module.hadacore_transform(out, inplace=True)
-        return out.view(x.shape)
+        return out[: rows.shape[0]].view(x.shape)
 
 
 #: Kernels of ``x @ H`` by name.

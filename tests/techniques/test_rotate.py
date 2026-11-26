@@ -119,6 +119,18 @@ def test_hadacore_kernel_matches_the_torch_kernel(block: int) -> None:
     assert torch.equal(x, original)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(importlib.util.find_spec("vllm") is None, reason="needs vLLM's compiled ops")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("block", [64, 128])
+@pytest.mark.parametrize("rows", [1, 2, 3, 5])
+def test_hadacore_kernel_transforms_a_decode_step(block: int, rows: int) -> None:
+    x = torch.randn(rows, block, device="cuda", dtype=torch.bfloat16)
+    kernel = HADAMARD_KERNELS.get("hadacore")
+    torch.testing.assert_close(kernel(x, block).float(), hadamard_transform(x.float(), block, "torch"),
+                               atol=2e-2, rtol=2e-2)
+
+
 def test_hadacore_kernel_declines_what_it_gets_wrong() -> None:
     kernel = HADAMARD_KERNELS.get("hadacore")
     assert not kernel.available(torch.randn(4, 1024), 1024)
