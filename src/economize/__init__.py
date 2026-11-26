@@ -19,7 +19,7 @@ exported from the root stay importable but are not part of :data:`__all__`.
 from __future__ import annotations
 
 # Imported for their side effects: they register the built-in techniques, formats, exporters and backends.
-from . import _wiring, compat, techniques  # noqa: F401
+from . import _wiring, compat, kernels, techniques  # noqa: F401
 from ._version import __version__
 from .core import (
     BACKEND_SUPPORT,
