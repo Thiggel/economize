@@ -277,7 +277,7 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
         "jump": lambda base, tok, args: _trained_jump(base, args),
         "jump_draft_int8": lambda base, tok, args: _trained_jump(base, args, DraftQuantConfig(format="int8")),
         "jump_kv_fp8": lambda base, tok, args: _trained_jump(base, args, FP8KVConfig()),
-        "quant_fake_int4": lambda base, tok, args: economize.apply(base, QuantConfig(format="int4", group_size=128)),
+        "quant_fake_int4": lambda base, tok, args: economize.apply(base, QuantConfig(format="int4", group_size=128, backend="fake")),
         "quant_ct_int4": lambda base, tok, args: economize.apply(base, ct("int4")),
         # kernel backends: the export reads the codes back from the packed weights (GPU-only modules)
         "quant_marlin_int4": lambda base, tok, args: economize.apply(
@@ -289,7 +289,7 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
         # economize's linear method: factored maps (vLLM's fused maps hold factored and dense shards)
         "lowrank": lambda base, tok, args: economize.apply(base, LowRankConfig(compression=0.2),
                                                            calibration=_calibration(tok)),
-        "wanda": lambda base, tok, args: economize.apply(base, PruneConfig(method="wanda", sparsity=0.3),
+        "wanda": lambda base, tok, args: economize.apply(base, PruneConfig(method="wanda", sparsity=0.3, semi_structured=False),
                                                          calibration=_calibration(tok)),
         "depth_prune": lambda base, tok, args: economize.apply(base, DepthPruneConfig(num_blocks=2),
                                                                calibration=_calibration(tok)),
