@@ -80,7 +80,7 @@ against the table below (it reads the table from this file, so a new package mus
 | Layer | Packages |
 |---|---|
 | 0 | `_version`, `_deprecation`, `errors`, `unwrap`, `validation` |
-| 1 | `registry`, `modules`, `attention` |
+| 1 | `registry`, `modules`, `attention`, `kernels` |
 | 2 | `arch` |
 | 3 | `runtime` |
 | 4 | `decoding` |
