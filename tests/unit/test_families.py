@@ -161,7 +161,8 @@ def test_kv_projection_without_query_matches_the_layer(family: str) -> None:
         layer = adapter.layer(index)
         proj = getattr(adapter.attention_module(index), "q_proj", None)
         calls: list[int] = []
-        handle = proj.register_forward_hook(lambda *_: calls.append(1)) if isinstance(proj, nn.Module) else None
+        hook = lambda *_, calls=calls: calls.append(1)
+        handle = proj.register_forward_hook(hook) if isinstance(proj, nn.Module) else None
         key, value = adapter.kv_projection(index, layer, hidden, ctx)
         if handle is not None:
             handle.remove()

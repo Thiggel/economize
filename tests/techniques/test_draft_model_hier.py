@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from test_drafter_draft_model import truncated
 
 import economize
 from economize import ConfigError, DecodeConfig
@@ -28,7 +29,6 @@ from economize.techniques.early_exit import EarlyExitConfig
 from economize.techniques.jump import JumpConfig
 from economize.techniques.quant import QuantConfig
 from helpers import PROMPT_LEN, VOCAB, make_family_model, make_tiny_model, reference_greedy
-from test_drafter_draft_model import truncated
 
 DRAFT_LAYERS = 5
 CAPACITY = 64

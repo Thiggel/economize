@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -13,6 +13,7 @@ from ...runtime import ExactPass
 from ..draft_model.drafter import CATCHUP, MODULE, DraftModelDrafter
 
 if TYPE_CHECKING:
+    from ...decoding.graphs import GraphWrap
     from ...decoding.request import DraftRequest
     from ...runtime import KVCache, LayerRunner
     from .._drafting import StepWrap
@@ -68,7 +69,8 @@ class HierDraftModelDrafter(DraftModelDrafter):
         enabled = super().enable_graphs(wrap)
         if enabled and self.inner is not None:
             self._wrap = wrap
-            self.inner.enable_graphs(wrap)
+            # the decoder passes a GraphWrap (Drafter.enable_graphs); StepWrap is the self-drafters' narrower view
+            self.inner.enable_graphs(cast("GraphWrap", wrap))
         return enabled
 
     def begin(self, runner: LayerRunner, cache: KVCache, batch_size: int) -> None:
@@ -80,7 +82,7 @@ class HierDraftModelDrafter(DraftModelDrafter):
             # the static draft cache was replaced: the inner drafter's graphs read the old one
             assert self._make_inner is not None
             self.inner = self._make_inner()
-            self.inner.enable_graphs(self._wrap)
+            self.inner.enable_graphs(cast("GraphWrap", self._wrap))
         self._graph_cache = self._cache
         self.inner.begin(self.draft_runner, self._cache, batch_size)
 

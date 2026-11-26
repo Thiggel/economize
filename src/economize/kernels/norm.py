@@ -53,7 +53,7 @@ class NormSpec:
 
 
 #: RMSNorm classes that :func:`economize.kernels.fuse` replaces, by class name. Register a new class with
-#: ``NORM_KERNELS.register("MyRMSNorm", NormSpec(...))``; ``tests/unit/test_kernels.py`` checks every entry
+#: ``NORM_KERNELS.register("MyRMSNorm", NormSpec(...))``; ``tests/unit/test_fused_kernels.py`` checks every entry
 #: whose class it can import against the class's own forward.
 NORM_KERNELS: Registry[NormSpec] = Registry("RMSNorm kernel", entry_point_group="economize.norm_kernels")
 

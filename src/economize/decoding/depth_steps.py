@@ -316,7 +316,7 @@ class DepthSteps:
 
     def _body(self, key: _Key) -> torch.Tensor:
         if key[0] == "device":
-            return self._device_body(key[1])  # type: ignore[arg-type]
+            return self._device_body(key[1])
         return self._segment_body(key)  # type: ignore[arg-type]
 
     def _head(self, x: torch.Tensor) -> torch.Tensor:

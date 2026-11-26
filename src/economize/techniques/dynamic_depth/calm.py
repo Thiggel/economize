@@ -260,8 +260,10 @@ class CalmPolicy(DepthPolicy):
     supports_device_steps: ClassVar[bool] = True
 
     def device_plan(self, index: int) -> StepPlan:
-        action = self.planned(index)
-        if not self._step_active or index <= self._first_measured():
+        if not self._step_active:
+            return STEP_RUN
+        action = self.plan(index)
+        if index <= self._first_measured():
             return action
         return StepBranch(0, action, STEP_FILL if self.fill_kv else STEP_SKIP)
 

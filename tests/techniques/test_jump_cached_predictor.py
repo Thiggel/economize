@@ -214,7 +214,8 @@ def test_ragged_batch_decodes_like_single_rows(variant: str, lossless: bool) -> 
         assert together == [reference_greedy(model.base_model, p, MAX_NEW).tolist() for p in prompts]
 
 
-@pytest.mark.parametrize("variant", ["depth1", "depth2", "depth3_linear_readout", "empty_window_last", "empty_window_readout"])
+@pytest.mark.parametrize("variant", ["depth1", "depth2", "depth3_linear_readout", "empty_window_last",
+                                     "empty_window_readout"])
 @pytest.mark.parametrize("cycle", [3, 5])
 def test_lossy_drafts_are_the_rollout_of_the_generated_sequence(variant: str, cycle: int) -> None:
     """A lossy decode with cycle length ``N`` drafts what the teacher-forced rollout of the generated sequence

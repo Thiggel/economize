@@ -2,7 +2,7 @@
 ``apply_rotary_pos_emb`` (two slices, ``neg``, ``cat``, two products and a sum).
 
 The kernel rounds both products and the sum to the dtype of the input, exactly as the reference bf16/fp16
-arithmetic does, and its output is bitwise equal to the reference (``tests/unit/test_kernels.py``).
+arithmetic does, and its output is bitwise equal to the reference (``tests/unit/test_fused_kernels.py``).
 
 ``transformers`` modeling files call the module-level function ``apply_rotary_pos_emb`` from their attention
 forward, so the only hook is that module global. :func:`install_rope` replaces it in the modeling modules listed in
