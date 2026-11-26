@@ -19,15 +19,15 @@ the graphs too: the generation binds the wrapped cache (:meth:`DecodeGraphs.bind
 inside the wrapper's ``external_pass`` (its pass boundaries, eagerly), and the graphs are dropped whenever the cache's
 ``graph_state`` changes.
 
-All graphs share one memory pool. This is safe because they never run concurrently and every graph's outputs stay
-referenced by its :class:`~economize.runtime.StaticStep`. Outputs of a replay are overwritten by the next replay of the
-same graph; the loop reads them before that.
+All graphs share one memory pool, except the private steps of :meth:`DecodeGraphs.wrap`. Sharing is safe because the
+graphs never run concurrently and every graph's outputs stay referenced by its :class:`~economize.runtime.StaticStep`.
+Outputs of a replay are overwritten by the next replay of the same graph; the loop reads them before that.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 
@@ -49,8 +49,11 @@ from ..runtime import (
 
 __all__ = ["DecodeGraphs", "GraphWrap", "static_cache_class"]
 
-#: What :meth:`Drafter.enable_graphs` receives: turns a step function of tensors into its graphed version.
-GraphWrap = Callable[[Callable[..., Any]], StaticStep]
+class GraphWrap(Protocol):
+    """What :meth:`Drafter.enable_graphs` receives (:meth:`DecodeGraphs.wrap`): turns a step function of tensors into
+    its graphed version; ``private=True`` records it into a memory pool of its own (see :meth:`DecodeGraphs.wrap`)."""
+
+    def __call__(self, fn: Callable[..., Any], *, private: bool = False) -> StaticStep: ...
 
 
 def static_cache_class(kind: str) -> type[KVCache] | None:
@@ -108,12 +111,14 @@ class DecodeGraphs:
         """Graphs recorded so far (over all steps)."""
         return self._pool.num_graphs
 
-    def wrap(self, fn: Callable[..., Any]) -> StaticStep:
+    def wrap(self, fn: Callable[..., Any], *, private: bool = False) -> StaticStep:
         """``fn`` (a function of tensors without host synchronization) as a graphed step of this decoder.
 
-        The step's graphs are dropped whenever the cache is rebuilt.
+        The step's graphs are dropped whenever the cache is rebuilt. A ``private`` step records into a memory pool of
+        its own: its owner may reset it at any time (e.g. to keep a bounded set of graphs for many step variants),
+        which a step on the shared pool must never do while the decoder's other graphs replay.
         """
-        return self._pool.step(fn)
+        return self._pool.step(fn, private=private)
 
     def cache_for(self, capacity: int, batch_size: int, ring: RingSpec | None = None) -> KVCache:
         """The static cache for a generation of ``batch_size`` rows that needs ``capacity`` positions, with the

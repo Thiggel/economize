@@ -296,38 +296,46 @@ def test_drafter_type() -> None:
     assert technique.layer_span == (1, LAYERS) and "plan=None" in repr(technique)
 
 
-def _graph_log(monkeypatch) -> tuple[list[int], list[int], list[int]]:
-    """Record the graphed steps the KnapSpec drafter resets, enables and runs eagerly (ids of the steps)."""
+def _graph_log(monkeypatch) -> tuple[list[Any], set[int], list[int]]:
+    """Record the CUDA-graph steps the KnapSpec drafter resets (the reset steps' StaticSteps), the ids of the steps
+    on a decoder's shared memory pool, and the ids of GraphedSteps that ran eagerly."""
+    from economize.runtime import GraphPool
     from economize.techniques._drafting import GraphedStep
 
-    resets: list[int] = []
-    enabled: list[int] = []
+    resets: list[Any] = []
+    shared: set[int] = set()
     eager: list[int] = []
-    reset, enable, call = GraphedStep.reset, GraphedStep.enable, GraphedStep.__call__
-    monkeypatch.setattr(GraphedStep, "reset", lambda self: (resets.append(id(self)), reset(self))[1])
-    monkeypatch.setattr(GraphedStep, "enable", lambda self, wrap: (enabled.append(id(self)), enable(self, wrap))[1])
+    reset, call, step = GraphedStep.reset, GraphedStep.__call__, GraphPool.step
+    monkeypatch.setattr(GraphedStep, "reset", lambda self: (resets.append(self._graph), reset(self))[1])
+
+    def pool_step(self, fn, *, private=False, **kwargs):
+        made = step(self, fn, private=private, **kwargs)
+        if not private:
+            shared.add(id(made))
+        return made
 
     def traced(self, *args):
         if not self.enabled:
             eager.append(id(self))
         return call(self, *args)
 
+    monkeypatch.setattr(GraphPool, "step", pool_step)
     monkeypatch.setattr(GraphedStep, "__call__", traced)
-    return resets, enabled, eager
+    return resets, shared, eager
 
 
-def test_graphed_steps_are_never_reset_by_the_drafter(monkeypatch) -> None:
+def test_skip_set_graphs_are_private_and_least_recently_used(monkeypatch) -> None:
     """The sequence of xb31_tune_ks (several decoding configurations, ``refresh()`` between them, more skip sets
-    than ``max_graphs``), which died on H100 with an illegal memory access in an exact-pass graph replay once the
-    drafter had started evicting: resetting the graphed step of an old skip set destroys its graphs inside the memory
-    pool that the exact-pass graphs share. The drafter graphs the first ``max_graphs`` skip sets per cache and drafts
-    the others eagerly, without resetting anything; every generation stays equal to plain greedy decoding.
+    than ``max_graphs``), which died on H100 with an illegal memory access in an exact-pass graph replay when the
+    drafter reset skip-set graphs recorded into the pool that the exact-pass graphs share. Every skip set now records
+    into a private pool: the drafter evicts the least recently used one (only private steps are reset), never drafts
+    eagerly, and every generation stays equal to plain greedy decoding.
     On the CPU the graph path runs with :class:`~economize.runtime.StaticStep` executing eagerly."""
     from economize.decoding.loop import CycleDecoder
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: None)
     monkeypatch.setattr(CycleDecoder, "_graphable", lambda self: True)
-    resets, enabled, eager = _graph_log(monkeypatch)
+    resets, shared, eager = _graph_log(monkeypatch)
     graphed: list[int] = []
     select = KnapSpecDrafter._select_graph
     monkeypatch.setattr(KnapSpecDrafter, "_select_graph",
@@ -343,8 +351,26 @@ def test_graphed_steps_are_never_reset_by_the_drafter(monkeypatch) -> None:
         for prompt, reference in zip(prompts, references):
             assert torch.equal(model.decode(prompt, 30, decoding=decoding).tokens, reference)
     assert len(graphed) > len(prompts) and max(graphed) == 1, "too few searches, or more graphs than max_graphs"
-    assert not set(resets) & set(enabled), "the drafter reset a graphed step"
-    assert eager, "no skip set beyond max_graphs drafted eagerly"
+    assert resets, "no skip-set graph was evicted"
+    assert not {id(r) for r in resets} & shared, "the drafter reset a step of the shared pool"
+    assert not eager, "a skip set drafted eagerly"
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_reuse_plan_keeps_the_skip_set_across_generations(reuse: bool) -> None:
+    """With ``reuse_plan`` a generation shorter than ``interval`` drafts with the previous generation's skip set
+    and searches only once ``interval`` tokens were decoded over generations; output stays plain greedy."""
+    base = make_tiny_model()
+    model = _model(KnapSpecConfig(latency=FLAT, interval=50, min_similarity=-1.0, max_draft=4, prompt_tokens=8,
+                                  reuse_plan=reuse), base, cycle_length=5)
+    prompts = _prompts(lengths=(12, 7, 20, 9))
+    searches = []
+    for prompt in prompts:
+        result = model.decode(prompt, 20)
+        assert torch.equal(result.tokens, reference_greedy(base, prompt, 20))
+        searches.append(sum(1 for e in result.cost.events if e.kind == SEARCH_COST))
+    # without reuse: one search per generation; with it: the first generation, then about every 50 tokens
+    assert searches == ([1, 1, 1, 1] if not reuse else [1, 0, 1, 0]), searches
 
 
 # ---- CUDA ----------------------------------------------------------------------------------------------------------
@@ -370,8 +396,8 @@ def test_latency_measurement_records_no_cuda_graph(monkeypatch) -> None:
 @pytest.mark.parametrize("measured", [False, True])
 def test_graphed_knapspec_with_more_skip_sets_than_graphs_equals_greedy(monkeypatch, measured: bool) -> None:
     """Real CUDA graphs, a search every 4 tokens and one graphed skip set: the exact-pass graphs keep replaying
-    while later skip sets draft eagerly (and, measured, while the latency is timed mid-generation)."""
-    resets, enabled, eager = _graph_log(monkeypatch)
+    while the drafter evicts private skip-set graphs (and, measured, while the latency is timed mid-generation)."""
+    resets, shared, eager = _graph_log(monkeypatch)
     base = make_family_model("gemma4_text").cuda()
     config = KnapSpecConfig(latency=None if measured else FLAT, interval=4, min_similarity=-1.0, max_draft=4,
                             max_graphs=1, prompt_tokens=8, calibration_lengths=(8, 32), calibration_repeats=2)
@@ -383,4 +409,4 @@ def test_graphed_knapspec_with_more_skip_sets_than_graphs_equals_greedy(monkeypa
         for prompt in prompts:
             assert torch.equal(model.decode(prompt, 30, decoding=decoding).tokens, reference_greedy(base, prompt, 30))
     torch.cuda.synchronize()
-    assert not set(resets) & set(enabled) and eager
+    assert resets and not {id(r) for r in resets} & shared and not eager

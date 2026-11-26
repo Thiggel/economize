@@ -23,6 +23,41 @@ def test_reset_renews_the_pool_of_every_step(monkeypatch) -> None:
     assert pool.handle == 1
 
 
+def test_private_steps_keep_their_own_pool_and_are_held_weakly(monkeypatch) -> None:
+    handles = itertools.count()
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: next(handles))
+    pool = GraphPool()
+    shared, private = pool.step(lambda x: x + 1), pool.step(lambda x: x * 2, private=True)
+    resets: list[str] = []
+    monkeypatch.setattr(private, "reset", lambda: resets.append("private"))
+    pool.reset()
+    assert (shared.pool, private.pool) == (1, None) and resets == ["private"]
+    assert pool.steps == [shared] and list(pool.private_steps) == [private]
+    monkeypatch.undo()  # monkeypatch holds the patched step
+    del private
+    gc.collect()
+    assert not list(pool.private_steps)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_resetting_a_private_step_keeps_the_shared_graphs() -> None:
+    """Dropping a private step's graphs (an LRU eviction) while the shared pool's graphs keep replaying."""
+    x = torch.randn(64, 64, device="cuda")
+    pool = GraphPool(x.device)
+    shared = pool.step(lambda t: t @ t + 1)
+    expected = x @ x + 1
+    for _ in range(3):
+        shared(x)
+    for round_ in range(4):
+        private = pool.step(lambda t, r=round_: t * r - 1, private=True)
+        for _ in range(3):
+            out = private(x)
+        assert private.num_graphs == 1 and torch.equal(out, x * round_ - 1)
+        private.reset()
+        assert torch.allclose(shared(x), expected)
+    assert pool.num_graphs == 1
+
+
 def test_disabled_pool_runs_eagerly() -> None:
     pool = GraphPool(enabled=False)
     step = pool.step(lambda x: x + 1)

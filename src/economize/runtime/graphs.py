@@ -11,13 +11,16 @@ must allocate its persistent state (cache buffers) before capture; the warm-up c
 On CPU, or with ``enabled=False``, the function runs eagerly.
 
 Steps that share a memory pool and drop their graphs together (every graph of a decoder when its KV cache is rebuilt)
-are created by a :class:`GraphPool`, which renews the pool on each reset.
+are created by a :class:`GraphPool`, which renews the pool on each reset. A pool can also hand out private steps:
+each records into a memory pool of its own, so its owner may drop its graphs at any time (an LRU of graphs), while
+the pool still drops them with all the others on a reset.
 """
 
 from __future__ import annotations
 
 import contextlib
 import gc
+import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -162,17 +165,28 @@ class GraphPool:
         self.device = device
         self.enabled = enabled
         self.steps: list[StaticStep] = []
+        self.private_steps: weakref.WeakSet[StaticStep] = weakref.WeakSet()
         self.handle: Any = self._new_handle()
 
-    def step(self, fn: Callable[..., Any], **kwargs: Any) -> StaticStep:
-        """``fn`` as a :class:`StaticStep` on this pool (keyword arguments as for :class:`StaticStep`)."""
-        step = StaticStep(fn, pool=self.handle, enabled=self.enabled and kwargs.pop("enabled", True), **kwargs)
+    def step(self, fn: Callable[..., Any], *, private: bool = False, **kwargs: Any) -> StaticStep:
+        """``fn`` as a :class:`StaticStep` on this pool (keyword arguments as for :class:`StaticStep`).
+
+        A ``private`` step records into a memory pool of its own, so its owner may :meth:`StaticStep.reset` it at any
+        time without touching the graphs of the shared pool. The pool holds it weakly (a dropped step is forgotten)
+        and still resets it in :meth:`reset`.
+        """
+        enabled = self.enabled and kwargs.pop("enabled", True)
+        if private:
+            step = StaticStep(fn, pool=None, enabled=enabled, **kwargs)
+            self.private_steps.add(step)
+            return step
+        step = StaticStep(fn, pool=self.handle, enabled=enabled, **kwargs)
         self.steps.append(step)
         return step
 
     def reset(self) -> None:
-        """Drop the graphs of every step and record the next ones into a fresh pool."""
-        for step in self.steps:
+        """Drop the graphs of every step and record the next shared ones into a fresh pool."""
+        for step in (*self.steps, *self.private_steps):
             step.reset()
         self.handle = self._new_handle()
         for step in self.steps:
@@ -180,8 +194,8 @@ class GraphPool:
 
     @property
     def num_graphs(self) -> int:
-        """Graphs recorded so far (over all steps)."""
-        return sum(step.num_graphs for step in self.steps)
+        """Graphs recorded so far (over all steps, private ones included)."""
+        return sum(step.num_graphs for step in (*self.steps, *self.private_steps))
 
     def _new_handle(self) -> Any:
         if not self.enabled:
