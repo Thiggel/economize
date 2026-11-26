@@ -1,4 +1,4 @@
-"""The packed KIVI storage: the cache really holds low-bit codes, and it decodes like the simulated storage."""
+"""The packed KIVI storage: the cache really holds low-bit codes, and it decodes like the in-place reference."""
 
 from __future__ import annotations
 
@@ -7,12 +7,13 @@ import torch
 
 import economize
 from economize.attention.interface import install
-from economize.errors import ConfigError
+from economize.errors import ConfigError, IncompatibleTechniquesError
 from economize.runtime import phase
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.kv_kivi_fused import FusedKIVIConfig
 from economize.techniques.kv_quant import KIVI_STORAGES, KIVIConfig, PackedKIVICache, fake_quantize
 from helpers import VOCAB, make_tiny_model
+from kv_reference import ReferenceKIVICache, use_reference_kivi
 
 PREFIX, TOTAL, SLOTS = 12, 40, 64
 LAYERS, KV_HEADS, DIM = 6, 2, 16  # make_tiny_model: 6 layers, 2 KV heads of width 16
@@ -52,12 +53,11 @@ def _packed_bytes(slots: int, bits: int, group: int, ring: int, element: int) ->
 
 
 def test_storages_are_registered() -> None:
-    assert {"simulated", "packed"} <= set(KIVI_STORAGES.names())
-    assert KIVI_STORAGES.get("packed").simulation is None
-    assert KIVI_STORAGES.get("simulated").simulation is not None
+    assert KIVI_STORAGES.names() == ["packed"]
     assert KIVIConfig().kivi_storage == "packed"
-    with pytest.raises(ConfigError):
-        KIVIConfig(storage="paged")
+    for storage in ("paged", "simulated"):
+        with pytest.raises(ConfigError):
+            KIVIConfig(storage=storage)
     with pytest.raises(ConfigError):
         KIVIConfig(headroom=0)
 
@@ -91,29 +91,35 @@ def test_the_cache_holds_the_packed_bytes(bits: int, group: int) -> None:
 
 
 @pytest.mark.parametrize("attn", ["sdpa", "eager", "economize"])
-def test_packed_decodes_like_the_simulated_storage(attn: str) -> None:
-    """Dequantized entries equal those of the simulated (fake-quant) storage bit for bit, through every attention
-    path: the transient dense copy (``sdpa``, ``eager``) and the packed format (``"economize"``)."""
+def test_packed_decodes_like_the_reference(attn: str) -> None:
+    """Dequantized entries equal those of the in-place reference (fake quantization in the dense buffers) bit for
+    bit, through every attention path: the transient dense copy (``sdpa``, ``eager``) and the packed format
+    (``"economize"``)."""
     install()
     seq = _sequence()
     logits = {}
-    for storage in ("simulated", "packed"):
-        config = KIVIConfig(bits=2, group_size=4, residual_length=8, headroom=8, storage=storage)
+    for storage in ("reference", "packed"):
+        config = KIVIConfig(bits=2, group_size=4, residual_length=8, headroom=8)
         model = economize.apply(make_tiny_model(attn=attn), config)
-        logits[storage], _ = _decode(model, seq)
+        if storage == "reference":
+            use_reference_kivi(model)
+        logits[storage], cache = _decode(model, seq)
+        assert isinstance(cache, ReferenceKIVICache if storage == "reference" else PackedKIVICache)
         model.detach()
-    torch.testing.assert_close(logits["packed"], logits["simulated"], atol=1e-5, rtol=0)
+    torch.testing.assert_close(logits["packed"], logits["reference"], atol=1e-5, rtol=0)
 
 
-def test_packed_generation_matches_simulated_over_a_batch() -> None:
+def test_packed_generation_matches_the_reference_over_a_batch() -> None:
     prompts = [torch.randint(1, VOCAB, (n,), generator=torch.Generator().manual_seed(n)) for n in (12, 7, 20)]
     lengths = [24, 17, 30]
     tokens = {}
-    for storage in ("simulated", "packed"):
-        model = economize.apply(make_tiny_model(), KIVIConfig(bits=2, group_size=4, residual_length=8, storage=storage))
+    for storage in ("reference", "packed"):
+        model = economize.apply(make_tiny_model(), KIVIConfig(bits=2, group_size=4, residual_length=8))
+        if storage == "reference":
+            use_reference_kivi(model)
         tokens[storage] = [r.tokens for r in model.decode_batch(prompts, lengths)]
         model.detach()
-    assert all(torch.equal(a, b) for a, b in zip(tokens["packed"], tokens["simulated"]))
+    assert all(torch.equal(a, b) for a, b in zip(tokens["packed"], tokens["reference"]))
 
 
 @pytest.mark.parametrize("chunk", [1, 4])
@@ -159,20 +165,18 @@ def test_scales_beyond_the_fp16_range_are_refused() -> None:
     base = make_tiny_model()
     base.model.layers[0].self_attn.k_proj.weight.mul_(1e7)
     model = economize.apply(base, KIVIConfig(bits=2, group_size=4, residual_length=4))
-    with pytest.raises(ConfigError, match="simulated"):
+    with pytest.raises(ConfigError, match="fp16 range"):
         _decode(model, _sequence())
     model.detach()
 
 
-def test_packed_storage_falls_back_beside_other_kv_techniques() -> None:
-    """Another KV technique wraps the dense cache, so the default storage falls back to simulated; asking for the
-    packed one explicitly is refused."""
-    evict = KVEvictConfig(recent=8, storage="masked")
-    model = economize.apply(make_tiny_model(), KIVIConfig(), evict)
-    assert model.techniques["kivi"].storage == "simulated"
-    model.detach()
-    with pytest.raises(ConfigError, match="storage"):
-        economize.apply(make_tiny_model(), KIVIConfig(storage="packed"), evict)
+def test_kivi_is_refused_beside_other_kv_techniques() -> None:
+    """Another KV technique would wrap the cache whose buffers KIVI owns, so the recipe is refused with the reason
+    (by the compatibility rules, and by attach for a recipe that gets past them)."""
+    reason = economize.incompatibility(KIVIConfig(), KVEvictConfig(recent=8))
+    assert reason is not None and "packed codes" in reason
+    with pytest.raises((ConfigError, IncompatibleTechniquesError), match="packed codes|wraps the same cache"):
+        economize.apply(make_tiny_model(), KIVIConfig(), KVEvictConfig(recent=8))
 
 
 def test_packed_storage_is_reported_real_and_decodes_eagerly() -> None:
@@ -180,12 +184,9 @@ def test_packed_storage_is_reported_real_and_decodes_eagerly() -> None:
     technique = model.techniques["kivi"]
     assert technique.storage == "packed" and technique.simulation() is None and not technique.graph_safe
     model.detach()
-    simulated = economize.apply(make_tiny_model(), KIVIConfig(storage="simulated"))
-    assert simulated.techniques["kivi"].simulation() is not None and simulated.techniques["kivi"].graph_safe
-    simulated.detach()
 
 
-def test_fused_kivi_keeps_its_own_storage() -> None:
+def test_fused_kivi_uses_the_packed_storage() -> None:
+    assert FusedKIVIConfig().kivi_storage == "packed"
     with pytest.raises(ConfigError):
-        FusedKIVIConfig(storage="packed")
-    assert FusedKIVIConfig().kivi_storage == "simulated"
+        FusedKIVIConfig(storage="simulated")

@@ -1,11 +1,11 @@
 """KIVI KV cache read as packed codes by the attention kernel (``kivi_fused``).
 
-``kivi`` simulates KIVI: it writes the dequantized values back into the cache's own dtype, so attention reads two
-bytes per element as before and only the byte accounting shows the compression. ``kivi_fused`` quantizes exactly
-the same entries with the same codes and additionally keeps the packed codes, scales and zero points, which an
-attention kernel that reads the ``"kivi"`` packed format (:mod:`economize.attention.kivi`, part of
-``"economize"``) attends over directly. Attention then reads ``bits / 8`` bytes per quantized element plus the
-group scales::
+``kivi_fused`` stores the cache exactly as ``kivi`` does (:class:`~economize.techniques.kv_quant.PackedKIVICache`:
+packed codes with fp16 scales and zero points, and the recent entries in a short full-precision ring, no dense
+buffer) and requires an attention kernel that reads the ``"kivi"`` packed format
+(:mod:`economize.attention.kivi`, part of ``"economize"``). Decoding passes then attend over the codes directly, so
+attention reads ``bits / 8`` bytes per quantized element plus the group scales, and the cache holds only those
+bytes::
 
     import economize
     import economize.attention
@@ -15,14 +15,13 @@ group scales::
     hf_model = AutoModelForCausalLM.from_pretrained(name, attn_implementation="economize")
     model = economize.apply(hf_model, FusedKIVIConfig(bits=2, group_size=32, residual_length=128))
 
-The kernel dequantizes with the arithmetic of the simulation, so it sees the values ``kivi`` writes bit for bit
-and greedy outputs equal those of ``kivi`` under the same attention implementation. The dense buffers stay
-allocated (every fallback, such as prefill on ``sdpa``, reads them), so this technique speeds up attention without
-reducing the memory the process holds; the byte accounting is that of ``kivi``.
+The kernel dequantizes with the arithmetic of ``kivi``, so greedy outputs equal those of ``kivi`` under the same
+attention implementation. Passes longer than ``headroom`` (the prompt) attend over a transient dense copy of the
+layer that is freed after the layer has run. Decoding runs eagerly (no CUDA graphs).
 """
 
 from __future__ import annotations
 
-from .fused import FusedKIVICache, FusedKIVIConfig, FusedKIVITechnique
+from .fused import FusedKIVIConfig, FusedKIVITechnique
 
-__all__ = ["FusedKIVICache", "FusedKIVIConfig", "FusedKIVITechnique"]
+__all__ = ["FusedKIVIConfig", "FusedKIVITechnique"]

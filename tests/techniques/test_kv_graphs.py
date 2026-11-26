@@ -26,8 +26,6 @@ from helpers import VOCAB, make_tiny_model, perturb
 # Head dim 16: groups of 8 tokens / channels and a residual of 8 tokens quantize most of a 16-token generation.
 KIVI = {"group_size": 8, "residual_length": 8}
 GRAPH_SAFE = {
-    "kivi": (KIVIConfig(bits=2, storage="simulated", **KIVI), "sdpa"),  # packed storage decodes eagerly
-    "kivi_fused": (FusedKIVIConfig(bits=2, **KIVI), "economize"),
     "kv_fp8_fused": (FusedFP8KVConfig(), "economize"),
     # A budget of 8 prompt entries: the prompts of 13, 9 and 11 tokens are evicted, those of 5 and 7 are not.
     "kv_evict_fused": (FusedKVEvictConfig(method="snapkv", heavy=4, observation_window=4), "economize"),
@@ -36,7 +34,7 @@ GRAPH_SAFE = {
     # The same on sdpa, where its storage is compact: a ring of 6 + 8 entries that wraps in the longer rows.
     "streaming_compact": (KVEvictConfig(method="streaming", recent=6, sinks=2, headroom=8), "sdpa"),
 }
-KERNEL_PATHS = {"kivi_fused": "kernel_kivi", "kv_evict_fused": "kernel_gathered"}
+KERNEL_PATHS = {"kv_evict_fused": "kernel_gathered"}
 # Rows of different lengths that stop at different times, so that finished rows leave the batch (cache reorders).
 LENGTHS, MAX_NEW = (13, 5, 9), [16, 9, 12]
 
@@ -77,8 +75,12 @@ def test_graph_safety_of_the_kv_techniques() -> None:
         model = _model(name, "cpu", jump=False)
         wrapping = model.decoder(DecodeConfig(cycle_length=1)).wrap_cache
         assert isinstance(wrapping, CacheWrapping) and wrapping.graph_safe, name
-    for config in (FP8KVConfig(), KVEvictConfig(method="h2o", recent=4, heavy=4), KIVIConfig(**KIVI)):
-        model = economize.apply(make_tiny_model(), config)
+    for config, attn in (
+        (FP8KVConfig(), "sdpa"),
+        (KIVIConfig(**KIVI), "sdpa"),  # the packed storage hands layers fresh tensors on every pass
+        (FusedKIVIConfig(bits=2, **KIVI), "economize"),
+    ):
+        model = economize.apply(make_tiny_model(attn), config)
         assert not model.decoder(DecodeConfig(cycle_length=1)).wrap_cache.graph_safe
 
 
@@ -107,7 +109,7 @@ def test_cpu_graph_path_decodes_like_eager(cpu_graphs: None, name: str, cycle: i
 
 
 def test_eager_decoding_keeps_no_wrapper() -> None:
-    model = _model("kivi", "cpu", jump=False)
+    model = _model("kv_fp8_fused", "cpu", jump=False)
     decoding = DecodeConfig(cycle_length=1)
     model.decode(_prompts("cpu")[0], 4, decoding=decoding)
     assert model.decoder(decoding).graphs is None

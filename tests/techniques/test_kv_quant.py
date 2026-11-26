@@ -13,6 +13,7 @@ from economize.runtime import phase
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.kv_quant import FP8KVConfig, KIVIConfig, fake_quantize, fp8_round_trip, kivi_bytes
 from helpers import VOCAB, make_tiny_model, reference_greedy
+from kv_reference import use_reference_kivi
 
 PREFIX, TOTAL = 12, 40
 
@@ -359,27 +360,9 @@ def test_fake_quantize_in_the_fp16_range_rounds_scales_to_fp16() -> None:
     assert torch.equal(fake_quantize(x, 2, dim=-1), expected)
 
 
-def test_kivi_cache_with_huge_keys_stays_finite() -> None:
-    base = make_tiny_model()  # the simulated storage clamps scales beyond the fp16 range; the packed one refuses them
-    model = economize.apply(base, KIVIConfig(bits=2, group_size=4, residual_length=4, storage="simulated"))
-    runner = model.runner
-    cache = model.techniques["kivi"].wrap_cache(runner.new_cache(64))
-    seq = torch.randint(0, VOCAB, (1, PREFIX), generator=torch.Generator().manual_seed(0))
-    with phase("prefill"):
-        runner.forward(seq, runner.context(cache, torch.arange(PREFIX)[None], trusted=True))
-    base_cache = cache.inner
-    for layer_idx in base_cache.keys:
-        base_cache.keys[layer_idx][..., :PREFIX, 0] = 2e5
-    cache.pass_begin([PREFIX])
-    for layer_idx in base_cache.keys:
-        keys, values = base_cache.read(layer_idx)
-        assert torch.isfinite(keys).all() and torch.isfinite(values).all()
-    model.detach()
-
-
 @pytest.mark.parametrize(
     "config",
-    [KIVIConfig(bits=2, group_size=4, residual_length=4), FP8KVConfig(), KVEvictConfig(recent=4, storage="masked")],
+    [KIVIConfig(bits=2, group_size=4, residual_length=4), FP8KVConfig(), KVEvictConfig(recent=4)],
     ids=["kivi", "fp8", "kv_evict"],
 )
 def test_padding_only_rows_are_not_accounted(config: object) -> None:
@@ -405,16 +388,18 @@ def test_padding_only_rows_are_not_accounted(config: object) -> None:
 @pytest.mark.parametrize(
     "config",
     [
-        KIVIConfig(bits=2, group_size=4, residual_length=4, storage="simulated"),
+        KIVIConfig(bits=2, group_size=4, residual_length=4),
         FP8KVConfig(),
-        KVEvictConfig(recent=4, storage="masked"),
     ],
-    ids=["kivi", "fp8", "kv_evict"],
+    ids=["kivi", "fp8"],
 )
 def test_wrapper_exposes_the_buffers_and_length_of_the_wrapped_cache(config: object) -> None:
     """``keys``, ``values`` and ``get_seq_length`` are the wrapped cache's, so code written for a plain cache (the RL
-    teacher's ``detached_cache``, the ``generate`` integration) works on a wrapped one."""
+    teacher's ``detached_cache``, the ``generate`` integration) works on a wrapped one. (KIVI runs its in-place
+    reference here: the packed storage keeps no dense buffer in the wrapped cache.)"""
     model = economize.apply(make_tiny_model(), config)
+    if isinstance(config, KIVIConfig):
+        use_reference_kivi(model)
     runner = model.runner
     inner = runner.new_cache(64)
     cache = model.techniques[config.technique].wrap_cache(inner)  # type: ignore[attr-defined]
@@ -456,31 +441,16 @@ def test_cache_wrapper_accounts_covered_layers_through_the_hook_and_the_rest_den
     assert 1 not in wrapper.stats.rows
 
 
-def test_kivi_counts_fp32_scales_once_one_leaves_the_fp16_range() -> None:
-    """Values beyond the fp16 range keep their scale and zero point in fp32 on the simulated storage, and the byte
-    accounting then counts 4 bytes for each instead of 2."""
-    base = make_tiny_model()
-    with torch.no_grad():
-        for layer in base.model.layers:
-            layer.self_attn.v_proj.weight.mul_(1e7)
-    model = economize.apply(base, KIVIConfig(bits=2, group_size=4, residual_length=8, storage="simulated"))
-    result = model.decode(_sequence()[0, :PREFIX], 20)
-    summary = model.techniques["kivi"].cost_summary(result)
-    config = model.techniques["kivi"].config
-    assert summary["kv_bytes"] == 6 * kivi_bytes(30, 24, 22, 2, 16, 4, config, scale_bytes=4)
-    assert kivi_bytes(30, 24, 22, 2, 16, 4, config, scale_bytes=4) > kivi_bytes(30, 24, 22, 2, 16, 4, config)
-
-
-@pytest.mark.parametrize("storage", ["simulated", "packed"])
-def test_kivi_warns_when_the_value_group_falls_back_to_the_head_dim(storage: str) -> None:
-    model = economize.apply(make_tiny_model(), KIVIConfig(bits=2, group_size=5, residual_length=10, storage=storage))
+def test_kivi_warns_when_the_value_group_falls_back_to_the_head_dim() -> None:
+    model = economize.apply(make_tiny_model(), KIVIConfig(bits=2, group_size=5, residual_length=10))
     with pytest.warns(UserWarning, match="not a multiple of group_size 5"):
         model.decode(_sequence()[0, :PREFIX], 20)
 
 
-def test_fused_kivi_refuses_a_head_dim_that_does_not_pack() -> None:
-    from economize.techniques.kv_kivi_fused.fused import _LayerStore
-
+def test_packed_kivi_refuses_a_head_dim_that_does_not_pack() -> None:
+    model = economize.apply(make_tiny_model(), KIVIConfig(bits=2, group_size=2, residual_length=2))
+    cache = model.techniques["kivi"].wrap_cache(model.runner.new_cache(8))
     keys = torch.zeros(1, 1, 8, 6)
     with pytest.raises(ConfigError, match="does not pack into whole bytes"):
-        _LayerStore(keys, keys, bits=2, group=2)
+        cache._allocate(0, keys, keys)
+    model.detach()

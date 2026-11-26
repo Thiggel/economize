@@ -9,8 +9,8 @@
 
 Both techniques wrap the cache of every generation (:class:`~economize.techniques._kv.CacheWrapper`), act only on
 committed entries, and compose with drafters, dynamic depth and weight techniques. They are lossy and
-training-free. KIVI stores its covered layers as packed codes by default (``storage="packed"``, see
-:mod:`.packed`), so the cache really holds fewer bytes; ``storage="simulated"`` keeps dense buffers. The shared
+training-free. KIVI stores its covered layers as packed codes (``storage="packed"``, see :mod:`.packed`), so
+the cache really holds fewer bytes. The shared
 base (:mod:`economize.techniques._kv`) also serves the KV eviction techniques of
 :mod:`economize.techniques.kv_evict`; it is re-exported here.
 """

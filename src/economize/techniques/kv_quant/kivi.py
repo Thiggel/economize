@@ -9,16 +9,16 @@ tokens old. With ``l`` committed tokens, ``floor(l / R) * R`` keys and ``max(0, 
 The prompt is quantized at the end of its pass, later entries at the start of each exact pass, and only committed
 ones (see :mod:`.wrapper`); draft K/V written between exact passes stay in full precision, so draft rollback and
 tree compaction need no extra work. The byte accounting counts ``bits / 8`` bytes per quantized element plus an
-fp16 scale and zero point per group, as the paper's kernels store them (fp32, 4 bytes each, once a scale or zero point
-of the simulated storage exceeded the fp16 range and stayed in fp32). A head dimension that is not a multiple of
+fp16 scale and zero point per group, as the paper's kernels store them. A head dimension that is not a multiple of
 ``group_size`` quantizes each value token as one group of the whole head dimension (:func:`value_group`, with a
 warning); the accounting counts one scale and zero point per value token then.
 
-How the cache holds the entries is a storage of :data:`~.storage.KIVI_STORAGES`. The default ``"packed"`` storage
-(:class:`~.packed.PackedKIVICache`) keeps the quantized entries as packed codes with fp16 scales and zero points and
-the recent ones in a short full-precision ring, so the memory really shrinks. ``"simulated"`` (:class:`KIVICache`)
-quantizes in the cache's own dtype and writes the dequantized values back into the dense buffers: the same numerics
-with the full dense memory, graph-safe, and the storage used when another KV technique wraps the same cache.
+:class:`KIVICache` decides what is quantized when and accounts the bytes; how the cache holds the entries is a
+storage of :data:`~.storage.KIVI_STORAGES`. The built-in ``"packed"`` storage (:class:`~.packed.PackedKIVICache`)
+keeps the quantized entries as packed codes with fp16 scales and zero points and the recent ones in a short
+full-precision ring, so the memory really shrinks. It owns the buffers of its layers, so KIVI refuses (at
+configuration time, with the reason) recipes in which something else writes or rewraps those buffers: another
+KV-cache technique on the same cache, layers that share caches, and trainable layer copies.
 """
 
 from __future__ import annotations
@@ -31,12 +31,12 @@ import torch
 from torch import nn
 
 from ...core.config import TechniqueConfig
-from ...core.metadata import Family, Saving, Simulation, TechniqueInfo
-from ...core.technique import AttachContext, register_technique
+from ...core.metadata import Family, Saving, TechniqueInfo
+from ...core.technique import AttachContext, Technique, register_technique
 from ...errors import ConfigError
 from ...runtime import KVCache, current_phase
 from ...validation import check_choice, check_layers, check_positive
-from .._kv import CacheWrapper, KVCacheTechnique, check_positional, innermost
+from .._kv import CacheWrapper, KVCacheTechnique, check_positional
 from .storage import KIVI_STORAGES
 
 if TYPE_CHECKING:
@@ -59,19 +59,14 @@ class KIVIConfig(TechniqueConfig):
         residual_length: Most recent tokens kept in full precision (``R``, a multiple of ``group_size``; 128 in
             the paper). A residual at least as long as the generation quantizes nothing, which is exact.
         layers: 1-indexed layers whose cache is quantized (empty: every layer).
-        storage: How the cache stores its entries (:data:`~.storage.KIVI_STORAGES`): ``"packed"`` keeps packed
-            codes and a full-precision ring and no dense buffer, so the memory really shrinks; ``"simulated"``
-            quantizes in place inside the dense buffers. ``None`` (the default) picks ``"packed"`` and falls back
-            to ``"simulated"`` where packed storage cannot run (another KV-cache technique, shared layer caches,
-            trainable layer copies); an explicit ``"packed"`` raises there instead.
+        storage: How the cache stores its entries (:data:`~.storage.KIVI_STORAGES`); ``None`` (the default) is
+            ``"packed"``: packed codes and a full-precision ring and no dense buffer, so the memory really shrinks.
         headroom: Ring slots of the packed storage beyond ``residual_length``: room for the uncommitted tokens of
             one cycle (draft steps and a verify pass). Passes of at most this many queries read the packed codes
             directly in an attention kernel that supports them.
     """
 
     technique: ClassVar[str] = "kivi"
-    #: Whether the configuration may use another storage than ``"simulated"``.
-    packable: ClassVar[bool] = True
     bits: int = 2
     group_size: int = 32
     residual_length: int = 128
@@ -91,16 +86,11 @@ class KIVIConfig(TechniqueConfig):
         check_positive("headroom", self.headroom)
         if self.storage is not None:
             check_choice("storage", self.storage, tuple(KIVI_STORAGES.names()))
-            if not self.packable and self.storage != "simulated":
-                raise ConfigError(f"{self.technique} supports only storage='simulated', got {self.storage!r}")
 
     @property
     def kivi_storage(self) -> str:
-        """The storage in use when nothing blocks it: :attr:`storage`, else ``"packed"`` (``"simulated"`` for a
-        configuration that is not :attr:`packable`)."""
-        if self.storage is not None:
-            return self.storage
-        return "packed" if self.packable else "simulated"
+        """The storage in use: :attr:`storage`, else ``"packed"``."""
+        return self.storage if self.storage is not None else "packed"
 
     def validate(self, adapter: ArchAdapter) -> None:
         check_layers(self.layers, adapter)
@@ -112,7 +102,7 @@ def fake_quantize(x: torch.Tensor, bits: int, dim: int) -> torch.Tensor:
 
     Scale and zero point are rounded to fp16, the format in which the KIVI kernels store them. A scale or zero point
     beyond the fp16 range (``|K/V|`` above 65504, which bf16 and fp32 caches can hold) stays in fp32 instead of
-    overflowing to ``inf``; :class:`KIVICache` then counts 4 bytes per scale and zero point.
+    overflowing to ``inf``; the packed storage refuses such a block, since it stores fp16 scales.
     """
     codes, scale, low = quantize(x, bits, dim)
     return (codes * scale + low).to(x.dtype)
@@ -176,7 +166,9 @@ def kivi_bytes(tokens: int | torch.Tensor, keys_quantized: int | torch.Tensor, v
 
 
 class KIVICache(CacheWrapper):
-    """The cache of one generation under KIVI (see the module docstring)."""
+    """What KIVI quantizes when, and the bytes it accounts, for the cache of one generation (see the module
+    docstring). A storage subclass holds the entries: it implements :meth:`_apply_jobs`, which quantizes the
+    blocks :meth:`_plan` names into its own buffers."""
 
     def __init__(self, inner: KVCache, config: KIVIConfig, layers: frozenset[int] | None) -> None:
         super().__init__(inner)
@@ -185,12 +177,10 @@ class KIVICache(CacheWrapper):
         self.keys_quantized = [0] * inner.batch_size  # per row: quantized key prefix (a multiple of R)
         self.values_quantized = [0] * inner.batch_size  # per row: quantized value prefix
         self._prompt_ends: list[int | None] | None = None  # per row, during the prompt pass: its end
-        self.scale_bytes = 2  # bytes per scale and zero point: 4 once one stayed in fp32 (beyond the fp16 range)
-        self._wide: list[torch.Tensor] = []  # per quantized block of the simulated storage: [] bool, fp32 fallback
+        self.scale_bytes = 2  # bytes per scale and zero point (fp16)
 
     def pass_begin(self, frontier: list[int | None]) -> None:
         self._quantize_committed(frontier)
-        self._check_wide()
         self.account(frontier, self._layer_bytes)
         self._prompt_ends = self._pass_ends() if current_phase() == "prefill" else None
 
@@ -200,14 +190,6 @@ class KIVICache(CacheWrapper):
         if self._prompt_ends is not None:
             ends, self._prompt_ends = self._prompt_ends, None
             self._quantize_committed(ends)
-
-    def _check_wide(self) -> None:
-        """Switch the accounting to fp32 scales once a quantized block kept one (one host sync per pass at most)."""
-        if self._wide:
-            device = self._wide[0].device
-            if bool(torch.stack([flag.to(device) for flag in self._wide]).any()):
-                self.scale_bytes = 4
-            self._wide = []
 
     def _pass_ends(self) -> list[int | None]:
         """One past the last slot every row writes in the current (eager) pass."""
@@ -243,35 +225,8 @@ class KIVICache(CacheWrapper):
         return jobs
 
     def _apply_jobs(self, jobs: dict[tuple[str, int, int], list[int]]) -> None:
-        """Quantize the blocks of :meth:`_plan` in place in the dense buffers of every covered layer."""
-        base = innermost(self.inner)
-        layers = [i for i in self.positional_buffers() if self.covers(i)]
-        for (kind, start, stop), rows in jobs.items():
-            for layer_idx in layers:
-                keys, values = base.read(layer_idx)
-                buffer = keys if kind == "k" else values
-                index = torch.tensor(rows, device=buffer.device)
-                block = buffer[index, :, start:stop]
-                buffer[index, :, start:stop] = self._quantize_block(layer_idx, kind, index, start, block)
-
-    def _quantize_block(
-        self, layer_idx: int, kind: str, rows: torch.Tensor, start: int, block: torch.Tensor
-    ) -> torch.Tensor:
-        """The dequantized ``block`` (``[rows, H, T, D]``, slots ``start:start+T`` of ``rows`` of a layer's key or
-        value buffer) that replaces it in place; a subclass may also keep the codes."""
-        return self._quantize(block, kind)
-
-    def _quantize(self, block: torch.Tensor, kind: str) -> torch.Tensor:
-        rows, heads, tokens, dim = block.shape
-        g = self.config.group_size
-        if kind == "k":  # per channel, groups of g tokens
-            grouped, axis = block.reshape(rows, heads, tokens // g, g, dim), 3
-        else:  # per token, groups of g channels
-            group = value_group(dim, g)
-            grouped, axis = block.reshape(rows, heads, tokens, dim // group, group), 4
-        codes, scale, low = quantize(grouped, self.config.bits, dim=axis)
-        self._wide.append((scale.abs() > _FP16_MAX).any() | (low.abs() > _FP16_MAX).any())
-        return (codes * scale + low).to(block.dtype).reshape(block.shape)
+        """Quantize the blocks of :meth:`_plan` (``(kind, start, stop)`` mapped to rows) into the storage."""
+        raise NotImplementedError(f"{type(self).__name__} stores no entries")
 
     def _layer_bytes(
         self, layer_idx: int, keys: torch.Tensor, committed: torch.Tensor
@@ -291,8 +246,6 @@ class KIVICache(CacheWrapper):
 
     def on_restart(self) -> None:
         self._prompt_ends = None
-        self.scale_bytes = 2
-        self._wide = []
         self.keys_quantized = [0] * self.batch_size
         self.values_quantized = [0] * self.batch_size
 
@@ -301,50 +254,32 @@ class KIVICache(CacheWrapper):
 class KIVITechnique(KVCacheTechnique):
     """KIVI: the KV cache in low-bit codes, keys quantized per channel and values per token.
 
-    See :class:`KIVIConfig`. Training-free; no parameters. :attr:`storage` is the storage in use; under
-    ``"packed"`` decoding runs eagerly (no CUDA graphs).
+    See :class:`KIVIConfig`. Training-free; no parameters. :attr:`storage` is the storage in use. The packed
+    storage hands layers fresh tensors on every pass, so decoding runs eagerly (no CUDA graphs).
     """
 
     name: ClassVar[str] = KIVIConfig.technique
     config_class: ClassVar[type[KIVIConfig]] = KIVIConfig
-    info = TechniqueInfo(
-        family=Family.KV_QUANTIZATION,
-        saves=Saving.KV_MEMORY,
-        lossless=False,
-        simulated=Simulation(Saving.KV_MEMORY, "writes the dequantized entries back into the dense cache"),
-    )
+    info = TechniqueInfo(family=Family.KV_QUANTIZATION, saves=Saving.KV_MEMORY, lossless=False)
     order: ClassVar[int] = 10
-    graph_safe: ClassVar[bool] = True  # simulated: quantizes in place at the pass boundaries
+    graph_safe: ClassVar[bool] = False  # the packed storage hands layers fresh tensors on every pass
     config: KIVIConfig
 
     def __init__(self, config: KIVIConfig, adapter: ArchAdapter) -> None:
         super().__init__(config, adapter)
         self.storage = config.kivi_storage
-        self._sync_graph_safe()
-
-    def _sync_graph_safe(self) -> None:
-        # The packed storage hands layers fresh tensors on every pass, so it decodes eagerly.
-        self.graph_safe = type(self).graph_safe and self.storage == "simulated"  # type: ignore[misc]
 
     @classmethod
-    def simulation_for(cls, config: TechniqueConfig | None = None) -> Simulation | None:
-        resolved = config if config is not None else cls.config_class
-        if not getattr(resolved, "packable", False):
-            return super().simulation_for(config)
-        if isinstance(resolved, type):
-            resolved = resolved()
-        assert isinstance(resolved, KIVIConfig)
-        return cls._storage_simulation(resolved.kivi_storage)
-
-    def simulation(self) -> Simulation | None:
-        if not self.config.packable:
-            return super().simulation()
-        return self._storage_simulation(self.storage)
-
-    @classmethod
-    def _storage_simulation(cls, storage: str) -> Simulation | None:
-        simulation = KIVI_STORAGES.get(storage).simulation
-        return simulation.within(cls.info.saves) if simulation is not None else None
+    def conflict(
+        cls, config: TechniqueConfig | None, other: type[Technique], other_config: TechniqueConfig | None
+    ) -> str | None:
+        reason = super().conflict(config, other, other_config)
+        if reason is None and issubclass(other, KVCacheTechnique):
+            reason = (
+                f"{cls.name} stores its layers as packed codes in a cache it owns, and {other.name} wraps the same "
+                "cache"
+            )
+        return reason
 
     def reads_packed(self) -> bool:
         """Whether the model's attention implementation reads the ``"kivi"`` packed format."""
@@ -354,19 +289,14 @@ class KIVITechnique(KVCacheTechnique):
         return accepts_packed_kv(implementation, "kivi")
 
     def make_wrapper(self, cache: KVCache) -> CacheWrapper:
-        storage = self.storage
-        if isinstance(cache, CacheWrapper) and storage != "simulated":  # another wrapper owns the buffers
-            storage = "simulated"
-        return KIVI_STORAGES.get(storage).factory(cache, self)
+        if isinstance(cache, CacheWrapper):  # attach() refuses every recipe that gets here
+            raise ConfigError(f"{self.name}: another wrapper ({type(cache).__name__}) owns the cache buffers")
+        return KIVI_STORAGES.get(self.storage).factory(cache, self)
 
     def attach(self, model: nn.Module, adapter: ArchAdapter, context: AttachContext | None = None) -> None:
-        if self.storage != "simulated":
-            reason = self._storage_blocker(adapter, context or AttachContext())
-            if reason is not None and self.config.storage is not None:
-                raise ConfigError(f"storage={self.storage!r} cannot run here: {reason}; use storage='simulated'")
-            if reason is not None:
-                self.storage = "simulated"
-                self._sync_graph_safe()
+        reason = self._storage_blocker(adapter, context or AttachContext())
+        if reason is not None:
+            raise ConfigError(f"{self.name} (storage={self.storage!r}) cannot run here: {reason}")
 
     def _storage_blocker(self, adapter: ArchAdapter, context: AttachContext) -> str | None:
         """Why the storage cannot run on this model and recipe (``None`` if it can)."""

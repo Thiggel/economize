@@ -25,6 +25,7 @@ from transformers import DynamicCache
 import economize
 from economize.runtime import phase
 from economize.techniques.kv_quant import KIVIConfig
+from kv_reference import use_reference_kivi
 from helpers import VOCAB, make_tiny_model
 
 PREFIX, TOTAL = 12, 44
@@ -93,14 +94,17 @@ def _teacher_forced(model: economize.EfficientModel, seq: torch.Tensor) -> torch
     return torch.cat(out).float()
 
 
-@pytest.mark.parametrize("storage", ["simulated", "packed"])
+@pytest.mark.parametrize("storage", ["in_place", "packed"])
 @pytest.mark.parametrize(("bits", "group_size", "residual_length"), [(2, 4, 8), (4, 8, 8), (2, 4, 4)])
 def test_kivi_matches_the_reference_schedule(storage: str, bits: int, group_size: int, residual_length: int) -> None:
     seq = torch.randint(0, VOCAB, (1, TOTAL), generator=torch.Generator().manual_seed(0))
-    config = KIVIConfig(bits=bits, group_size=group_size, residual_length=residual_length, storage=storage)
+    config = KIVIConfig(bits=bits, group_size=group_size, residual_length=residual_length)
     base = make_tiny_model(attn="eager")
     expected = _ref_kivi_logits(base, seq, config)
     dense = base(seq).logits[0].float()
-    logits = _teacher_forced(economize.apply(make_tiny_model(attn="eager"), config), seq)
+    model = economize.apply(make_tiny_model(attn="eager"), config)
+    if storage == "in_place":
+        use_reference_kivi(model)
+    logits = _teacher_forced(model, seq)
     assert (expected - dense).abs().max() > 1.0  # the quantization changes the logits
     torch.testing.assert_close(logits, expected, rtol=0, atol=5e-3)
