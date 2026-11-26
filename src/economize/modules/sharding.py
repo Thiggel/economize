@@ -18,6 +18,7 @@ split model and back.
 from __future__ import annotations
 
 import functools
+import types
 from typing import TYPE_CHECKING, TypeGuard, cast
 
 import torch
@@ -160,11 +161,14 @@ def _tensor_parallel_forward(module: nn.Module) -> tuple[TensorParallelLayer, De
     """The transformers parallel style, mesh and further arguments of ``module``'s sharded forward, ``None`` if the
     module keeps its class's forward or its forward is bound to the module itself.
 
-    ``accelerate``'s device hooks (``device_map``) install ``functools.partial(new_forward, module)``; a deep copy
-    rebinds such a partial to the copied module, so it needs no new forward.
+    ``accelerate``'s device hooks (``device_map``) install ``functools.partial(new_forward, module)`` and
+    :func:`economize.kernels.fuse` a method bound to the module; a deep copy rebinds both to the copied module, so
+    they need no new forward.
     """
     forward = module.__dict__.get("forward")
-    if forward is None or (isinstance(forward, functools.partial) and forward.args[:1] == (module,)):
+    if forward is None or (isinstance(forward, functools.partial) and forward.args[:1] == (module,)) or (
+        isinstance(forward, types.MethodType) and forward.__self__ is module
+    ):
         return None
     from transformers.distributed.tensor_parallel import TensorParallelLayer
 

@@ -93,6 +93,19 @@ def test_copy_of_a_dispatched_layer_runs_its_own_weights() -> None:
     assert not torch.equal(out, reference)
 
 
+def test_copy_of_a_fused_norm_runs_its_own_weights() -> None:
+    from economize.kernels import NORM_KERNELS, fuse_norm, is_fused
+
+    norm = next(m for m in make_family_model("llama").modules() if type(m).__name__ in NORM_KERNELS)
+    assert fuse_norm(norm)
+    block = trainable_copy(norm, torch.float32)
+    assert is_fused(block) and block.forward.__self__ is block
+    with torch.no_grad():
+        block.weight.add_(1.0)
+        x = torch.randn(2, 3, norm.weight.shape[0])
+        assert not torch.equal(block(x), norm(x))
+
+
 def test_float32_parameters_follow_device_moves_and_ignore_dtype_casts() -> None:
     from economize.modules import Float32Parameters
 
