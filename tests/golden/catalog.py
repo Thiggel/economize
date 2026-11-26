@@ -231,7 +231,9 @@ def _layer_skip() -> Tensors:
 
 @golden("knapspec")
 def _knapspec() -> Tensors:
-    return decode_after(KnapSpecConfig(latency=FLAT_LATENCY, keep_first=1))
+    """Searches every 4 tokens: the first searches find no skip set modelled faster than plain decoding (the plain
+    plan), a later one does, so the case holds both plain and drafted cycles."""
+    return decode_after(KnapSpecConfig(latency=FLAT_LATENCY, keep_first=1, interval=4))
 
 
 @golden("lookup")

@@ -12,8 +12,16 @@ synchronization per sublayer reads their similarities.
 After the last sublayer, every surviving budget ``j`` is a skip set with an acceptance rate ``alpha_j`` (the share
 of recent tokens whose greedy token it agrees on with the full model). The search returns the set and draft length
 ``gamma <= max_draft`` that maximize the modelled tokens per unit time
-``sum_{k=0..gamma} alpha^k / (gamma * t_draft + t_target)``, with ``t_draft = (K - j) Delta`` and
-``t_target = L (t_attn(n) + t_mlp)``.
+``sum_{k=0..gamma} alpha^k / (gamma * t_draft + t_target)``, with ``t_target = L (t_attn(n) + t_mlp)`` and
+``t_draft = t_target - |A| t_attn(n) - |M| t_mlp`` for a set that skips the attention of the layers ``A`` and the MLP
+of the layers ``M``. The draft cost comes from the measured latencies of the skipped sublayers: the rounded weights
+only discretize the budget axis of the program, and ``(K - j) Delta`` can be far off (with ``t_mlp = 1.4 Delta``
+both weights round to 1, and the empty set would be modelled 17 % faster than plain decoding).
+
+Only non-empty skip sets (``j > 0``) compete. The empty set has ``alpha = 1`` and a modelled speed of exactly
+``1 / t_target`` at every ``gamma``, which is plain decoding: drafting with the full model and verifying the drafts
+costs more than that in practice. When no non-empty set beats ``1 / t_target``, the search returns the plain plan
+(``draft_length = 0``) and the drafter proposes nothing until the next search.
 
 Approximation: a candidate's attention reads the exact K/V of the recent tokens from the cache (its own K/V are not
 written), so every candidate attends over the full model's keys and values of earlier positions. The paper does not
@@ -45,7 +53,8 @@ class SkipPlan:
     Attributes:
         attention: Layers (1-indexed) whose attention a draft step skips.
         mlp: Layers whose MLP a draft step skips (a layer in both is skipped whole).
-        draft_length: Draft tokens per cycle (``gamma``).
+        draft_length: Draft tokens per cycle (``gamma``); ``0`` is the plain plan (:meth:`plain`): no skip set is
+            modelled faster than plain decoding, so the drafter proposes nothing.
         acceptance: Estimated acceptance rate of a draft token (``alpha``).
         skipped_weight: Skipped latency weight ``j`` (in units of ``Delta``).
         speed: Modelled tokens per second of the choice.
@@ -59,6 +68,16 @@ class SkipPlan:
     skipped_weight: int = 0
     speed: float = 0.0
     similarity: float = 1.0
+
+    @classmethod
+    def plain(cls, speed: float = 0.0) -> SkipPlan:
+        """The plan that drafts nothing (plain decoding until the next search), at modelled speed ``speed``."""
+        return cls(draft_length=0, speed=speed)
+
+    @property
+    def drafts(self) -> bool:
+        """Whether the plan proposes draft tokens (``False`` for the plain plan)."""
+        return self.draft_length > 0
 
     @property
     def key(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -145,8 +164,8 @@ class KnapsackSearch:
         weight = (valid.float() / count.clamp(min=1)).to(tokens.hidden.device)
         mean_position = float((tokens.positions.float() * valid).sum() / count.clamp(min=1))
         if float(count) == 0:
-            return SkipPlan(), SearchStats(0, 0, 0)
-        w_attention, w_mlp, delta = self.weights(latency, mean_position + 1)
+            return SkipPlan.plain(), SearchStats(0, 0, 0)
+        w_attention, w_mlp, _ = self.weights(latency, mean_position + 1)
         total = L * (w_attention + w_mlp)
         budget = math.floor(total * self.max_skip_fraction)
         contexts: dict[int, LayerContext] = {}
@@ -183,8 +202,7 @@ class KnapsackSearch:
             states = new_states
             choices.append(choice)
         acceptance, head_tokens = self._acceptance(tokens, states)
-        plan = self._choose(choices, states, acceptance, similarity, total, delta, latency, mean_position + 1,
-                            w_attention, w_mlp)
+        plan = self._choose(choices, states, acceptance, similarity, latency, mean_position + 1, w_attention, w_mlp)
         return plan, SearchStats(layer_tokens // 2, head_tokens, int(mean_position))
 
     # ---- pieces --------------------------------------------------------------------------------------------------
@@ -230,29 +248,44 @@ class KnapsackSearch:
         return agree, tokens.hidden.shape[0] * tokens.hidden.shape[1] * len(states)
 
     def _choose(self, choices: list[dict[int, bool]], states: Mapping[int, torch.Tensor], acceptance: dict[int, float],
-                similarity: dict[int, float], total: int, delta: float, latency: SublayerLatency, length: float,
-                w_attention: int, w_mlp: int) -> SkipPlan:
-        """The (budget, draft length) pair with the highest modelled tokens per second, as a plan."""
+                similarity: dict[int, float], latency: SublayerLatency, length: float, w_attention: int, w_mlp: int
+                ) -> SkipPlan:
+        """The (budget, draft length) pair with the highest modelled tokens per second, as a plan; the plain plan
+        when no non-empty skip set is modelled faster than plain decoding (``1 / t_target``)."""
         L = self.adapter.num_layers
-        t_target = L * (latency.attention(length) + latency.mlp)
+        t_attention, t_mlp = latency.attention(length), latency.mlp
+        t_target = L * (t_attention + t_mlp)
+        plain = 1.0 / t_target
         best: tuple[float, int, int] | None = None
+        sets: dict[int, tuple[frozenset[int], frozenset[int]]] = {}
         for j in states:
+            if j == 0:  # the empty set: plain decoding plus the cost of verifying full-model drafts
+                continue
+            attention, mlp = sets[j] = _skip_set(choices, j, w_attention, w_mlp)
             alpha = acceptance[j]
-            t_draft = (total - j) * delta
+            t_draft = t_target - len(attention) * t_attention - len(mlp) * t_mlp
             for gamma in range(1, self.max_draft + 1):
                 speed = sum(alpha ** k for k in range(gamma + 1)) / (gamma * t_draft + t_target)
                 if best is None or speed > best[0] + 1e-12 * abs(best[0]):
                     best = (speed, j, gamma)
-        assert best is not None
+        if best is None or best[0] <= plain * (1 + 1e-9):
+            return SkipPlan.plain(plain)
         speed, j, gamma = best
-        attention: set[int] = set()
-        mlp: set[int] = set()
-        for s in range(len(choices) - 1, -1, -1):
-            if choices[s].get(j, False):
-                (attention if s % 2 == 0 else mlp).add(s // 2 + 1)
-                j -= w_attention if s % 2 == 0 else w_mlp
-        return SkipPlan(frozenset(attention), frozenset(mlp), gamma, acceptance[best[1]], best[1], speed,
-                        similarity.get(best[1], 1.0))
+        attention, mlp = sets[j]
+        return SkipPlan(attention, mlp, gamma, acceptance[j], j, speed, similarity.get(j, 1.0))
+
+
+def _skip_set(choices: list[dict[int, bool]], j: int, w_attention: int, w_mlp: int
+              ) -> tuple[frozenset[int], frozenset[int]]:
+    """The layers whose attention and whose MLP the candidate of budget ``j`` skips (traced back through the
+    per-sublayer choices of the program)."""
+    attention: set[int] = set()
+    mlp: set[int] = set()
+    for s in range(len(choices) - 1, -1, -1):
+        if choices[s].get(j, False):
+            (attention if s % 2 == 0 else mlp).add(s // 2 + 1)
+            j -= w_attention if s % 2 == 0 else w_mlp
+    return frozenset(attention), frozenset(mlp)
 
 
 def _padded(count: int, length: int) -> int:
