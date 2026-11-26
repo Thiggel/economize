@@ -33,7 +33,8 @@ class KnapSpecDrafter(SelfDrafter):
 
     The drafter keeps the embeddings (and Gemma-4's per-layer inputs) of the committed tokens of its last
     ``history`` exact passes. The first proposal of a generation measures the sublayer latencies when the
-    configuration gives none (once per technique: later generations reuse them) and searches on the prompt's tail.
+    configuration gives none (once per technique: later generations reuse them; from CUDA graphs when the decoder
+    uses them, see :func:`~economize.techniques.knapspec.measure_latency`) and searches on the prompt's tail.
     A search runs inside :meth:`propose`, so it counts to the draft phase's wall clock, and it is logged as one
     :data:`SEARCH_COST` event per row. A draft step reads :attr:`KnapSpecTechnique.footprint`, which follows the
     current set; the step proposes ``plan.draft_length`` tokens per cycle at most (the loop's ``cycle_length`` and
@@ -129,7 +130,7 @@ class KnapSpecDrafter(SelfDrafter):
         technique, config = self.technique, self.technique.config
         if technique.latency is None:
             technique.latency = measure_latency(self.runner, self._cache, technique.skipper,
-                                                config.calibration_lengths, config.calibration_repeats)
+                                                config.calibration_lengths, config.calibration_repeats, self._wrap)
         entries = list(self._history)
         tokens = SearchTokens(
             torch.cat([e.hidden for e in entries], 1),

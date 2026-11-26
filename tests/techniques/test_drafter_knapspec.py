@@ -376,9 +376,8 @@ def test_reuse_plan_keeps_the_skip_set_across_generations(reuse: bool) -> None:
 # ---- CUDA ----------------------------------------------------------------------------------------------------------
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-def test_latency_measurement_records_no_cuda_graph(monkeypatch) -> None:
-    """The measurement runs mid-generation next to the decoder's graphs; a graph capture there (in a pool of its
-    own, released right after) was one suspect of the xb31_tune_ks illegal memory access and is gone."""
+def test_eager_latency_measurement_records_no_cuda_graph(monkeypatch) -> None:
+    """Without the decoder's graph wrap (an eager decoder) the measurement times eager calls and captures nothing."""
     def no_graph(*args, **kwargs):
         raise AssertionError("measure_latency recorded a CUDA graph")
 
@@ -389,6 +388,31 @@ def test_latency_measurement_records_no_cuda_graph(monkeypatch) -> None:
     monkeypatch.setattr(torch.cuda, "CUDAGraph", no_graph)
     latency = measure_latency(runner, cache, skipper, (2, 8, 64), repeats=3)
     assert latency.mlp > 0 and latency.attention_base > 0 and latency.attention_slope >= 0
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_graphed_latency_measurement_releases_its_private_graphs() -> None:
+    """With the decoder's wrap the sublayers are timed from private graphs, which are dropped right after."""
+    from economize.runtime.graphs import GraphPool
+
+    base = make_tiny_model().cuda()
+    adapter = adapter_for(base)
+    runner, skipper = LayerRunner(adapter), SublayerSkipper(adapter)
+    cache, _, _ = _prefill(runner, torch.randint(1, VOCAB, (1, 6), device="cuda"))
+    pool = GraphPool(torch.device("cuda"))
+    captured = []
+    capture_step = pool.step
+
+    def wrap(fn, *, private=False):
+        assert private
+        step = capture_step(fn, private=True)
+        captured.append(step)
+        return step
+
+    latency = measure_latency(runner, cache, skipper, (2, 8, 64), repeats=3, graphs=wrap)
+    assert latency.mlp > 0 and latency.attention_base > 0 and latency.attention_slope >= 0
+    assert captured and pool.num_graphs == 0
 
 
 @pytest.mark.gpu

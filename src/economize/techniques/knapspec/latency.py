@@ -3,11 +3,15 @@
 KnapSpec weighs every sublayer by its latency in a one-token draft step. The paper measures the MLP once and the
 attention at several context lengths per hardware and fits the attention linearly in the context length.
 :func:`measure_latency` does the same on the model as it decodes: it times layer calls with only the attention (or
-only the MLP) of a ``[B, 1, d]`` query, queued back to back between CUDA events (``time.perf_counter`` on the CPU).
-No CUDA graph is recorded: the measurement runs in the middle of a generation, next to the decoder's graphs, and a
-capture there (with a memory pool of its own that is released right after) is avoided. The query writes its K/V
-to the cache's trash slot, so the cache keeps its contents. The fit averages the attention over the distinct attention
-patterns of the model (Gemma's sliding and global layers) weighted by how many layers use each.
+only the MLP) of a ``[B, 1, d]`` query between CUDA events (``time.perf_counter`` on the CPU), in the regime the draft
+steps run in. When the decoder replays its steps from CUDA graphs, ``repeats`` calls are recorded into one graph of a
+private step (a memory pool of its own, the same mechanism as the drafter's skip-set graphs) that is replayed, timed
+and reset. Eager timing would weigh the kernel launches instead of the kernels: an attention sublayer launches more
+kernels than an MLP, so eager timing makes it look about twice as expensive as the MLP on Gemma-4-E2B, where the
+graphed step finds them equal, and on a large model, whose MLP moves most of the weights, the search would skip
+the cheap attentions and save little. Without graphs the calls run eagerly, queued back to back. The query writes
+its K/V to the cache's trash slot, so the cache keeps its contents. The fit averages the attention over the distinct
+attention patterns of the model (Gemma's sliding and global layers) weighted by how many layers use each.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import torch
 from ...runtime.context import ContextLayout
 
 if TYPE_CHECKING:
+    from ...decoding.graphs import GraphWrap
     from ...runtime import KVCache, LayerCall, LayerRunner
     from .sublayer import SublayerSkipper
 
@@ -75,13 +80,40 @@ def _timer(fn: Callable[[], object], repeats: int, device: torch.device) -> floa
     return begin.elapsed_time(end) / 1e3 / repeats
 
 
+def _graphed_timer(fn: Callable[[], torch.Tensor], repeats: int, device: torch.device, wrap: GraphWrap) -> float:
+    """Seconds per call of ``fn``: ``repeats`` calls recorded into one graph of a private step, replayed between CUDA
+    events and dropped again."""
+
+    def calls(seed: torch.Tensor) -> torch.Tensor:
+        out = seed
+        for _ in range(repeats):
+            out = fn()
+        return out
+
+    step = wrap(calls, private=True)
+    seed = torch.zeros(1, device=device)
+    try:
+        for _ in range(step.warmup + 1):  # eager warm-up, then the capture (followed by one replay)
+            step(seed)
+        return _timer(lambda: step(seed), 2, device) / repeats
+    finally:
+        step.reset()
+
+
 def measure_latency(
-    runner: LayerRunner, cache: KVCache, skipper: SublayerSkipper, lengths: Sequence[int], repeats: int
+    runner: LayerRunner,
+    cache: KVCache,
+    skipper: SublayerSkipper,
+    lengths: Sequence[int],
+    repeats: int,
+    graphs: GraphWrap | None = None,
 ) -> SublayerLatency:
     """Time the sublayers of the model behind ``runner`` with ``cache`` (whose buffers exist: after a prefill).
 
     Context lengths beyond the cache's capacity are dropped (at least two must remain, else the attention is
     taken as flat). Every timed call is one layer on a ``[B, 1, d]`` query, ``B`` the cache's active batch size.
+    With ``graphs`` (the decoder's :meth:`~economize.decoding.DecodeGraphs.wrap`) on a CUDA device the calls are
+    timed from a CUDA graph, as the graphed draft steps run; otherwise eagerly.
     """
     adapter = runner.adapter
     L = adapter.num_layers
@@ -104,6 +136,8 @@ def measure_latency(
             return runner.run(hidden, ctx, index, index, overrides={index: call})[0]
 
         fn()  # builds the context's mask and rotary tables outside any capture
+        if graphs is not None and device.type == "cuda":
+            return _graphed_timer(fn, repeats, device, graphs)
         return _timer(fn, repeats, device)
 
     mlp = (sum(timed(mlp_layers[0], skipper.mlp_only(mlp_layers[0]), length) for length in usable) / len(usable)
