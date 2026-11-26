@@ -87,7 +87,10 @@ sampled = model.generate(ids, max_new_tokens=64, do_sample=True, temperature=0.7
 ```
 
 `DecodeConfig(cuda_graphs=True)` records the draft steps as CUDA graphs on a GPU. The drafter keeps up to
-`max_graphs` of them, one per skip set, and drops the least recently used.
+`max_graphs` of them, one per skip set, each in a memory pool of its own, and drops the least recently used.
+KnapSpec searches again at the start of every generation. A server that decodes many short requests can pass
+`KnapSpecConfig(reuse_plan=True)`, which keeps the skip set across generations and searches once every `interval`
+decoded tokens in total.
 
 ## Combining with other techniques
 

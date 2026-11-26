@@ -254,6 +254,27 @@ def test_graphed_draft_steps_are_greedy_and_follow_the_batch(draft_dir: str) -> 
     assert drafter._cache is not None and drafter._cache.capacity >= 150 + PROMPT_LEN
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@torch.no_grad()
+def test_chain_graphs_are_greedy_and_draft_as_the_step_graphs(draft_dir: str) -> None:
+    """With ``draft_loop_graph`` a greedy fixed-length proposal (catch-up plus all draft steps) replays as one graph
+    per draft length; it drafts and accepts exactly what the step graphs do, also when rows leave the batch."""
+    base = make_tiny_model().cuda()
+    model = _model(draft_dir, base)
+    prompts = [p.cuda() for p in _prompts()]
+    steps = DecodeConfig(cycle_length=4, cuda_graphs=True)
+    chain = DecodeConfig(cycle_length=4, cuda_graphs=True, draft_loop_graph=True)
+    for limits in ([24, 24, 24], [24, 3, 11], [24, 24, 24]):
+        stepwise = model.decode_batch(prompts, limits, decoding=steps)
+        chained = model.decode_batch(prompts, limits, decoding=chain)
+        for prompt, a, b, n in zip(prompts, stepwise, chained, limits):
+            assert torch.equal(b.tokens.cpu(), reference_greedy(base, prompt, n).cpu())
+            assert a.acceptance == b.acceptance
+    drafter = model.decoder(chain).active_drafter
+    assert isinstance(drafter, DraftModelDrafter) and 3 in drafter._chains
+
+
 # ---- cost accounting -----------------------------------------------------------------------------------------------
 def test_cost_log_counts_every_token_the_draft_lm_reads(draft_dir: str) -> None:
     model = _model(draft_dir, cycle_length=4)
@@ -381,6 +402,16 @@ def test_vocabulary_check() -> None:
         warnings.simplefilter("error")
         check_vocabularies(model, _tokenizer(["a", "b", "c", "d", "e"]), 8, 8)  # padded rows beyond the tokens
         check_vocabularies(None, None, 128, 160)
+
+
+def test_vocabulary_check_tolerates_pruned_draft_tokens() -> None:
+    """A draft token that holds the place of a pruned one (Gemma 4 E2B's ``<glitch_pruned_N>``) gives a warning;
+    any other disagreement next to it stays an error."""
+    model = _tokenizer(["a", "b", "c", "d"])
+    with pytest.warns(UserWarning, match=r"pruned 1 of the model's tokens .*id 2 is 'c'"):
+        check_vocabularies(model, _tokenizer(["a", "b", "<glitch_pruned_2>", "d"]), 4, 4)
+    with pytest.warns(UserWarning, match="pruned 1"), pytest.raises(ConfigError, match=r"1 token ids .* id 3 is 'd'"):
+        check_vocabularies(model, _tokenizer(["a", "b", "<glitch_pruned_2>", "x"]), 4, 4)
 
 
 def test_attach_checks_the_draft_vocabulary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

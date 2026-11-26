@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections import deque
-from typing import TYPE_CHECKING
+from collections import OrderedDict, deque
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -16,6 +16,7 @@ from .search import SearchStats, SearchTokens
 
 if TYPE_CHECKING:
     from ...decoding import Draft, DraftRequest
+    from ...decoding.graphs import GraphWrap
     from ...runtime import ExactPass, KVCache, LayerRunner
     from .._drafting import StepWrap
     from .technique import KnapSpecTechnique
@@ -38,10 +39,14 @@ class KnapSpecDrafter(SelfDrafter):
     current set; the step proposes ``plan.draft_length`` tokens per cycle at most (the loop's ``cycle_length`` and
     ``min_confidence`` may stop it earlier).
 
-    With CUDA graphs every skip set gets its own graphed step (a graph records the kernels of one set). The first
-    ``max_graphs`` skip sets searched over a cache are graphed; later ones draft eagerly. No graph is dropped while
-    the decoder's other graphs live: all of them share one memory pool, and the decoder drops them together when it
-    rebuilds its cache, after which the next skip sets are graphed again.
+    With CUDA graphs every skip set gets its own graphed step (a graph records the kernels of one set), recorded into
+    a memory pool of its own (:meth:`~economize.decoding.DecodeGraphs.wrap` with ``private=True``). The drafter keeps
+    the steps of the ``max_graphs`` most recently used skip sets and resets the least recently used one when a new set
+    needs a step; the private pool makes that safe while the exact-pass graphs of the shared pool keep replaying. The
+    decoder drops all of them when it rebuilds its cache.
+
+    With ``reuse_plan`` the skip set outlives the generation: the next generation drafts with it and searches again
+    once ``interval`` tokens were decoded since the last search, counted over generations.
 
     Attributes:
         last_search: What the latest search computed (``None`` before the first).
@@ -53,10 +58,10 @@ class KnapSpecDrafter(SelfDrafter):
     def __init__(self, technique: KnapSpecTechnique, runner: LayerRunner) -> None:
         super().__init__(technique, runner)
         self._history: deque[SearchTokens] = deque(maxlen=technique.config.history)
-        self._wrap: StepWrap | None = None
-        self._graphs: dict[tuple[tuple[int, ...], tuple[int, ...]], GraphedStep] = {}
-        self._eager_step = GraphedStep(self._step)  # skip sets beyond ``max_graphs``
-        self._searched_at: int | None = None
+        self._wrap: GraphWrap | None = None
+        self._graphs: OrderedDict[tuple[tuple[int, ...], tuple[int, ...]], GraphedStep] = OrderedDict()
+        self._origin: int | None = None  # position of this generation's first proposal, or of its latest search
+        self._carry = 0  # tokens decoded since the latest search in earlier generations (``reuse_plan``)
         self.last_search: SearchStats | None = None
         self.searches = 0
 
@@ -69,12 +74,17 @@ class KnapSpecDrafter(SelfDrafter):
             self._graphs.clear()
         super().begin(runner, cache, batch_size)
         self._history.clear()
-        self._searched_at = None
         self.searches = 0
-        self.technique.plan = None
+        technique = self.technique
+        if technique.config.reuse_plan and technique.plan is not None:
+            self._carry = technique.since_search
+            self._select_graph(technique.plan.key)
+        else:
+            self._carry, technique.plan, technique.since_search = 0, None, 0
+        self._origin = None
 
     def enable_graphs(self, wrap: StepWrap) -> bool:
-        self._wrap = wrap
+        self._wrap = cast("GraphWrap", wrap)  # the decoder's DecodeGraphs.wrap (takes ``private``)
         self._step_fn.enable(wrap)  # the step before the first search (unused: a proposal searches first)
         return True
 
@@ -101,10 +111,12 @@ class KnapSpecDrafter(SelfDrafter):
 
     def propose(self, request: DraftRequest) -> Draft:
         end = max(request.ends)
-        interval = self.technique.config.interval
-        if self.technique.plan is None or self._searched_at is None or end - self._searched_at >= interval:
+        if self._origin is None:
+            self._origin = end
+        if self.technique.plan is None or self._carry + end - self._origin >= self.technique.config.interval:
             self._search(request)
-            self._searched_at = end
+            self._origin, self._carry = end, 0
+        self.technique.since_search = self._carry + end - self._origin
         plan = self.technique.plan
         assert plan is not None
         while request.drafting and request.index < plan.draft_length:
@@ -137,19 +149,23 @@ class KnapSpecDrafter(SelfDrafter):
         request.footprint = draft_footprint(self)
 
     def _select_graph(self, key: tuple[tuple[int, ...], tuple[int, ...]]) -> None:
-        """Route the draft steps through the graphed step of skip set ``key`` (recorded on first use), or through
-        the eager step once ``max_graphs`` skip sets have graphed steps.
+        """Route the draft steps through the graphed step of skip set ``key`` (recorded on first use), evicting the
+        least recently used step once ``max_graphs`` skip sets have one.
 
-        A graphed step is never reset here: that would destroy its graphs inside the memory pool which the
-        decoder's exact-pass graphs share and keep replaying. The decoder resets all of them together.
+        Every step records into a private memory pool, so resetting an evicted step frees only its own graphs; the
+        exact-pass graphs in the decoder's shared pool are untouched.
         """
         if self._wrap is None:
             return
+        wrap = self._wrap
         step = self._graphs.get(key)
-        if step is None and len(self._graphs) < self.technique.config.max_graphs:
+        if step is None:
+            while len(self._graphs) >= self.technique.config.max_graphs:
+                self._graphs.popitem(last=False)[1].reset()
             step = self._graphs[key] = GraphedStep(self._step)
-            step.enable(self._wrap)
-        self._step_fn = step if step is not None else self._eager_step
+            step.enable(lambda fn: wrap(fn, private=True))
+        self._graphs.move_to_end(key)
+        self._step_fn = step
 
 
 def _gather(tensor: torch.Tensor, index: torch.Tensor) -> torch.Tensor:

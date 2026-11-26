@@ -270,7 +270,7 @@ with ragged lengths.
   `PhasePolicy` chooses a sparsification mode per phase and keeps `prefill` and `refresh` dense by default, so
   verification stays lossless).
 - `graphs.py`: `StaticStep(fn, *, warmup=2, enabled=True, pool=None)` records a function of tensors as one CUDA
-  graph per input signature (shapes, dtypes, devices) after `warmup` eager calls on a side stream and replays it
+  graph per input signature (shapes, dtypes, devices) after `warmup` eager calls on the current stream and replays it
   from then on. Inputs are copied into the graph's own buffers; outputs are the graph's static buffers, valid
   until the next replay of the same signature. `StaticKVCache(PositionalKVCache)` (in `cache.py`) never rebinds a
   buffer: it keeps one buffer set per batch size, `activate(batch_size)` switches sets between generations and

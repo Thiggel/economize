@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import warnings
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Protocol
@@ -25,6 +26,11 @@ if TYPE_CHECKING:
 __all__ = ["DraftModelTechnique", "Vocabulary", "check_vocabularies", "load_draft_model", "load_local_tokenizer"]
 
 logger = logging.getLogger(__name__)
+
+#: Draft LM tokens that only hold the place of a token its vocabulary dropped (Gemma 4 E2B/E4B name such ids
+#: ``<glitch_pruned_N>``). The draft LM never proposes them in practice, and verification rejects them if it does,
+#: so a placeholder where the model has a real token is no tokenizer mismatch.
+PLACEHOLDER_TOKENS: tuple[re.Pattern[str], ...] = (re.compile(r"<glitch_pruned_\d+>"),)
 
 
 class Vocabulary(Protocol):
@@ -121,8 +127,10 @@ def check_vocabularies(model_tokenizer: Vocabulary | None, draft_tokenizer: Voca
     With both tokenizers, every token id that both define must stand for the same token. A tokenizer that defines
     fewer than half of its LM head's ids is ignored (a folder without tokenizer files). Model token ids beyond
     the draft LM's vocabulary (its vocabulary is a strict prefix of the model's) are clamped to the draft LM's last
-    token when it reads them, which stays lossless but drafts poorly after them, so they give a warning. Without
-    the tokenizers only the sizes can be compared: a smaller draft embedding than the model's gives the warning.
+    token when it reads them, which stays lossless but drafts poorly after them, so they give a warning. A draft
+    token that only holds the place of a pruned one (``PLACEHOLDER_TOKENS``) is no mismatch: the draft LM cannot
+    usefully propose that id, so it gives a warning as well. Without the tokenizers only the sizes can be compared:
+    a smaller draft embedding than the model's gives the warning.
 
     Args:
         model_tokenizer: The model's tokenizer (``None``: unavailable).
@@ -139,7 +147,17 @@ def check_vocabularies(model_tokenizer: Vocabulary | None, draft_tokenizer: Voca
     if model_tokenizer is not None and draft_tokenizer is not None:
         model_tokens = _id_to_token(model_tokenizer.get_vocab())
         draft_tokens = _id_to_token(draft_tokenizer.get_vocab())
-        differ = sorted(i for i in model_tokens.keys() & draft_tokens.keys() if model_tokens[i] != draft_tokens[i])
+        shared = model_tokens.keys() & draft_tokens.keys()
+        differ = sorted(i for i in shared if model_tokens[i] != draft_tokens[i])
+        pruned = [i for i in differ if _placeholder(draft_tokens[i])]
+        differ = [i for i in differ if not _placeholder(draft_tokens[i])]
+        if pruned:
+            warnings.warn(
+                f"{draft} has pruned {len(pruned)} of the model's tokens (e.g. id {pruned[0]} is "
+                f"{model_tokens[pruned[0]]!r} for the model and {draft_tokens[pruned[0]]!r} for the draft LM): it "
+                "cannot propose them, which stays lossless",
+                stacklevel=3,
+            )
         if differ:
             first = differ[0]
             raise ConfigError(
@@ -166,6 +184,10 @@ def _covering(tokenizer: Vocabulary | None, rows: int, name: str) -> Vocabulary 
     logger.warning("economize: the tokenizer of %s defines %d of %d token ids; the vocabularies are compared by size "
                    "only", name, len(tokenizer.get_vocab()), rows)
     return None
+
+
+def _placeholder(token: str) -> bool:
+    return any(pattern.fullmatch(token) for pattern in PLACEHOLDER_TOKENS)
 
 
 def _id_to_token(vocab: Mapping[str, int]) -> dict[int, str]:

@@ -11,16 +11,19 @@ must allocate its persistent state (cache buffers) before capture; the warm-up c
 On CPU, or with ``enabled=False``, the function runs eagerly.
 
 Steps that share a memory pool and drop their graphs together (every graph of a decoder when its KV cache is rebuilt)
-are created by a :class:`GraphPool`, which renews the pool on each reset.
+are created by a :class:`GraphPool`, which renews the pool on each reset. A pool can also hand out private steps:
+each records into a memory pool of its own, so its owner may drop its graphs at any time (an LRU of graphs), while
+the pool still drops them with all the others on a reset.
 """
 
 from __future__ import annotations
 
 import contextlib
 import gc
+import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
 import torch
 
@@ -96,7 +99,11 @@ class StaticStep(Generic[_R_co]):
 
     Args:
         fn: The step. Positional tensor arguments only; everything else goes into the closure.
-        warmup: Eager calls per signature before capture (lazy allocations happen here).
+        warmup: Eager calls per signature before capture (lazy allocations happen here). They run on the current
+            stream. On a side stream, the caching allocator could hand the memory of a warm-up output back to that
+            stream's work while the current stream still read it: KnapSpec, which warms up a step per new skip set
+            in the middle of a generation, died on Gemma 4 with an illegal memory access that CUDA_LAUNCH_BLOCKING
+            hid.
         enabled: ``False`` always runs ``fn`` eagerly (debugging, CPU).
         pool: Memory pool shared with other graphs (``torch.cuda.graph_pool_handle()``).
     """
@@ -124,11 +131,18 @@ class StaticStep(Generic[_R_co]):
         calls = self._calls.get(key, 0)
         self._calls[key] = calls + 1
         if calls < self.warmup:
-            return self._side_stream(self.fn, *inputs)
+            return self.fn(*inputs)
         return self._capture(key, inputs)
 
     def reset(self) -> None:
-        """Drop every captured graph (after the wrapped function's persistent state was reallocated)."""
+        """Drop every captured graph (after the wrapped function's persistent state was reallocated).
+
+        The devices of the graphs are synchronized first: the decoding loop does not wait for every replay, and no
+        replay may still run when its graph and memory pool are destroyed (KnapSpec evicts skip-set graphs in the
+        middle of a generation).
+        """
+        for device in {captured.inputs[0].device for captured in self._graphs.values()}:
+            torch.cuda.synchronize(device)
         self._graphs.clear()
         self._calls.clear()
 
@@ -142,15 +156,6 @@ class StaticStep(Generic[_R_co]):
         output = capture(graph, lambda: self.fn(*static), inputs[0].device, pool=self.pool)
         self._graphs[key] = _Captured(graph, static, output)
         graph.replay()
-        return output
-
-    @staticmethod
-    def _side_stream(fn: Callable[..., _R], *inputs: torch.Tensor) -> _R:
-        stream = torch.cuda.Stream(inputs[0].device)
-        stream.wait_stream(torch.cuda.current_stream(inputs[0].device))
-        with torch.cuda.stream(stream):
-            output = fn(*inputs)
-        torch.cuda.current_stream(inputs[0].device).wait_stream(stream)
         return output
 
 
@@ -183,11 +188,24 @@ class GraphPool:
         self.device = device
         self.enabled = enabled
         self.steps: list[PoolMember] = []
+        self.private_steps: weakref.WeakSet[StaticStep[Any]] = weakref.WeakSet()
         self.handle: _POOL_HANDLE | None = self._new_handle()
 
-    def step(self, fn: Callable[..., _R], *, warmup: int = 2, enabled: bool = True) -> StaticStep[_R]:
-        """``fn`` as a :class:`StaticStep` on this pool (keyword arguments as for :class:`StaticStep`)."""
-        step = StaticStep(fn, pool=self.handle, enabled=self.enabled and enabled, warmup=warmup)
+    def step(
+        self, fn: Callable[..., _R], *, warmup: int = 2, enabled: bool = True, private: bool = False
+    ) -> StaticStep[_R]:
+        """``fn`` as a :class:`StaticStep` on this pool (keyword arguments as for :class:`StaticStep`).
+
+        A ``private`` step records into a memory pool of its own, so its owner may :meth:`StaticStep.reset` it at any
+        time without touching the graphs of the shared pool. The pool holds it weakly (a dropped step is forgotten)
+        and still resets it in :meth:`reset`.
+        """
+        enabled = self.enabled and enabled
+        if private:
+            own = StaticStep(fn, pool=None, enabled=enabled, warmup=warmup)
+            self.private_steps.add(own)
+            return own
+        step = StaticStep(fn, pool=self.handle, enabled=enabled, warmup=warmup)
         self.steps.append(step)
         return step
 
@@ -197,8 +215,8 @@ class GraphPool:
         self.steps.append(member)
 
     def reset(self) -> None:
-        """Drop the graphs of every step and record the next ones into a fresh pool."""
-        for step in self.steps:
+        """Drop the graphs of every step and record the next shared ones into a fresh pool."""
+        for step in (*self.steps, *self.private_steps):
             step.reset()
         self.handle = self._new_handle()
         for step in self.steps:
@@ -206,8 +224,8 @@ class GraphPool:
 
     @property
     def num_graphs(self) -> int:
-        """Graphs recorded so far (over all steps)."""
-        return sum(step.num_graphs for step in self.steps)
+        """Graphs recorded so far (over all steps, private ones included)."""
+        return sum(step.num_graphs for step in (*self.steps, *self.private_steps))
 
     def _new_handle(self) -> _POOL_HANDLE | None:
         if not self.enabled:

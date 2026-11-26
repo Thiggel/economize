@@ -42,7 +42,7 @@ from torch import nn
 
 from ..errors import ConfigError
 from ..runtime import ExactPass, LayerContext, LayerPolicy, LayerRunner, StepAction, StepBranch, StepPlan, phase
-from ..runtime.graphs import StaticStep, capture
+from ..runtime.graphs import capture
 from .passes import Pass
 from .protocols import Draft
 
@@ -166,7 +166,13 @@ class DepthSteps:
 
     # ---- the PoolMember interface ------------------------------------------------------------------------------
     def reset(self) -> None:
-        """Drop every recorded graph (the decoder's cache was rebuilt or its graph state changed)."""
+        """Drop every recorded graph (the decoder's cache was rebuilt or its graph state changed).
+
+        The device is synchronized first, as in :meth:`StaticStep.reset`: no replay may still run when its graph is
+        destroyed.
+        """
+        if self._segments or self._prelude is not None:
+            torch.cuda.synchronize(self.runner.adapter.device)
         self._segments.clear()
         self._prelude = self._prelude_cache = None
         self._ctx = self._hidden = None
@@ -262,7 +268,7 @@ class DepthSteps:
             self._tokens = token.clone()
             self._positions = torch.full((1, 1), position, dtype=torch.long, device=device)
             valid = torch.ones(1, 1, dtype=torch.bool, device=device)
-            StaticStep._side_stream(lambda _: self._prelude_body(cache, valid), self._tokens)  # lazy allocations
+            self._prelude_body(cache, valid)  # lazy allocations (on the current stream, see StaticStep)
             graph = torch.cuda.CUDAGraph()
             self._ctx, self._hidden = capture(graph, lambda: self._prelude_body(cache, valid), device, pool=self.pool)
             self._prelude, self._prelude_cache = graph, cache
@@ -299,7 +305,7 @@ class DepthSteps:
             return recorded[1]
         device = self.runner.adapter.device
         assert self._positions is not None
-        output = StaticStep._side_stream(lambda _: self._body(key), self._positions)  # the step's own run
+        output = self._body(key)  # the step's own run (on the current stream, see StaticStep)
         graph = torch.cuda.CUDAGraph()
         static = capture(graph, lambda: self._body(key), device, pool=self.pool)
         if self._memo_sizes() != self._memo:

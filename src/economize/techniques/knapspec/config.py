@@ -47,8 +47,10 @@ class KnapSpecConfig(TechniqueConfig):
             model's device the first time the drafter starts.
         calibration_lengths: Context lengths of the latency measurement.
         calibration_repeats: Timed calls per context length.
-        max_graphs: Skip sets whose draft steps run from CUDA graphs, per cache of the decoder (the first ones
-            searched; later skip sets draft eagerly).
+        max_graphs: Skip sets whose draft steps the drafter keeps as CUDA graphs (the most recently used ones; each
+            records into a memory pool of its own).
+        reuse_plan: Keep the skip set across generations and search again only after ``interval`` decoded tokens
+            counted over generations. ``False`` (the paper) searches at the start of every generation.
     """
 
     technique: ClassVar[str] = "knapspec"
@@ -65,6 +67,7 @@ class KnapSpecConfig(TechniqueConfig):
     calibration_lengths: tuple[int, ...] = (64, 512, 2048, 8192)
     calibration_repeats: int = 20
     max_graphs: int = 8
+    reuse_plan: bool = False
 
     def __post_init__(self) -> None:
         check_number("min_similarity", self.min_similarity, low=-1, high=1)

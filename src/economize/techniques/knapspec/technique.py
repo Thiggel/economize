@@ -40,6 +40,7 @@ class KnapSpecTechnique(Technique):
         latency: Measured or configured sublayer latencies (``None`` until measured on the first draft).
         skipper: The partial-layer calls of the model.
         search: The knapsack search of the configuration.
+        since_search: Tokens decoded since the latest search (counted over generations with ``reuse_plan``).
     """
 
     name = KnapSpecConfig.technique
@@ -55,6 +56,7 @@ class KnapSpecTechnique(Technique):
                                      config.max_skip_fraction, config.max_draft)
         self.latency: SublayerLatency | None = SublayerLatency(*config.latency) if config.latency else None
         self._plan: SkipPlan | None = None
+        self.since_search = 0
         self._calls: tuple[dict[int, LayerCall], SkipLayers | None] = ({}, None)
 
     # ---- the skip set --------------------------------------------------------------------------------------------
