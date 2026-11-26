@@ -210,6 +210,27 @@ def test_graphed_draft_steps_are_greedy_and_follow_the_batch(draft_dir: str) -> 
     assert drafter._cache is not None and drafter._cache.capacity >= 150 + PROMPT_LEN
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@torch.no_grad()
+def test_chain_graphs_are_greedy_and_draft_as_the_step_graphs(draft_dir: str) -> None:
+    """With ``draft_loop_graph`` a greedy fixed-length proposal (catch-up plus all draft steps) replays as one graph
+    per draft length; it drafts and accepts exactly what the step graphs do, also when rows leave the batch."""
+    base = make_tiny_model().cuda()
+    model = _model(draft_dir, base)
+    prompts = [p.cuda() for p in _prompts()]
+    steps = DecodeConfig(cycle_length=4, cuda_graphs=True)
+    chain = DecodeConfig(cycle_length=4, cuda_graphs=True, draft_loop_graph=True)
+    for limits in ([24, 24, 24], [24, 3, 11], [24, 24, 24]):
+        stepwise = model.decode_batch(prompts, limits, decoding=steps)
+        chained = model.decode_batch(prompts, limits, decoding=chain)
+        for prompt, a, b, n in zip(prompts, stepwise, chained, limits):
+            assert torch.equal(b.tokens.cpu(), reference_greedy(base, prompt, n).cpu())
+            assert a.acceptance == b.acceptance
+    drafter = model.decoder(chain).active_drafter
+    assert isinstance(drafter, DraftModelDrafter) and 3 in drafter._chains
+
+
 # ---- cost accounting -----------------------------------------------------------------------------------------------
 def test_cost_log_counts_every_token_the_draft_lm_reads(draft_dir: str) -> None:
     model = _model(draft_dir, cycle_length=4)

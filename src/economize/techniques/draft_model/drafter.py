@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -11,19 +13,24 @@ from ...decoding.cost import CostKind, LayerFootprint
 from ...decoding.graphs import static_cache_class
 from ...decoding.protocols import Draft, Drafter, draft_footprint
 from ...runtime import CacheSpec
+from ...runtime.transfer import device_tensor
 from .._drafting import GraphedStep
+from .._drafting.greedy_head import GreedyHead, LogitsGreedyHead, adapter_greedy_head
 
 if TYPE_CHECKING:
     from ...decoding.request import DraftRequest
     from ...runtime import ExactPass, KVCache, LayerRunner
 
-__all__ = ["DraftModelDrafter"]
+__all__ = ["GRAPHED_CATCH_UP", "DraftModelDrafter"]
 
 #: Cost-log kind of the committed tokens a draft LM processes before its first draft of a cycle (an alias of
 #: :data:`~economize.decoding.CostKind.DRAFT_CATCHUP`).
 CATCHUP = CostKind.DRAFT_CATCHUP
 #: The network name of the draft LM's events in the cost log (``CostModel(draft=...)`` prices it).
 MODULE = "draft_model"
+#: Widest catch-up replayed from a CUDA graph. A row owes one token after a rejection and two after a fully accepted
+#: cycle, so with this bound only the prompt (and a row that skipped cycles) catches up eagerly.
+GRAPHED_CATCH_UP = 4
 
 
 class DraftModelDrafter(Drafter):
@@ -42,10 +49,14 @@ class DraftModelDrafter(Drafter):
     ``"draft_model"`` (:attr:`footprint`; :attr:`layer_span` is ``(1, 0)``, no layer of the model); the owed
     tokens beyond the first are recorded as a ``"draft_catchup"`` event of the same network before it.
 
-    CUDA graphs (:meth:`enable_graphs`): the one-token draft steps are replayed from graphs, the catch-up of a cycle
-    (its width varies) runs eagerly. The draft LM's cache is then the static variant of its cache kind, kept across
-    generations and replaced (dropping the graphs) only when a generation needs more positions, and the per-row
-    token record lives in one persistent buffer per batch size.
+    CUDA graphs (:meth:`enable_graphs`): the one-token draft steps and every catch-up of at most
+    :data:`GRAPHED_CATCH_UP` tokens per row are replayed from graphs (one per width); a wider catch-up (the prompt)
+    runs eagerly. When the request allows a whole greedy chain at once
+    (:meth:`~economize.decoding.DraftRequest.graphed_chain_steps`, ``DecodeConfig.draft_loop_graph``), the catch-up
+    and all ``k`` draft steps of a cycle are one graph whose tokens are chosen on the device. The draft LM's cache is
+    then the static variant of its cache kind, kept across generations and replaced (dropping the graphs) only when a
+    generation needs more positions, and the per-row token record lives in one persistent buffer per batch size.
+    A proposal synchronizes with the device once, to find the positions the draft LM's cache still holds.
 
     Args:
         runner: The layer runner of the draft LM.
@@ -69,6 +80,8 @@ class DraftModelDrafter(Drafter):
         self._clamped: torch.Tensor | None = None  # count of clamped tokens, on the device (no synchronisation)
         self._step_fn = GraphedStep(self._step)
         self._seen_buffers: dict[int, torch.Tensor] = {}  # graph mode: ``_seen`` per batch size
+        self._catch_up_fn: Callable[..., Any] | None = None  # graph mode: the graphed catch-up (one graph per width)
+        self._chains: dict[int, Callable[..., Any]] = {}  # graph mode: catch-up and k greedy steps, per k
 
     @property
     def clamped_tokens(self) -> int:
@@ -96,12 +109,20 @@ class DraftModelDrafter(Drafter):
             self._cache = static(CacheSpec(cache.capacity, batch_size, self.draft_runner.adapter.cache_kind))
             self._seen_buffers.clear()
             self._clamped = torch.zeros((), dtype=torch.long, device=device)
-            self._step_fn.reset()
+            self._reset_graphs()
         else:
             self._cache.activate(batch_size)  # type: ignore[attr-defined]
         assert self._clamped is not None
         self._clamped.zero_()
         self._seen = self._seen_buffer(batch_size).fill_(-1)
+
+    def _reset_graphs(self) -> None:
+        """Drop every graph of the drafter (its cache was replaced)."""
+        self._step_fn.reset()
+        for graphed in (self._catch_up_fn, *self._chains.values()):
+            reset = getattr(graphed, "reset", None)
+            if reset is not None:
+                reset()
 
     def _seen_buffer(self, batch_size: int) -> torch.Tensor:
         """Graph mode: the persistent ``_seen`` buffer of ``batch_size`` rows."""
@@ -130,20 +151,35 @@ class DraftModelDrafter(Drafter):
     def propose(self, request: DraftRequest) -> Draft:
         if self._cache is None:
             raise RuntimeError("DraftModelDrafter.propose needs begin() first")
-        if request.drafting:
-            request.extend(self._catch_up(request))
+        if not request.drafting:
+            return request.draft()
+        catch_up = self._plan_catch_up(request)
+        graphed = self._step_fn.enabled and catch_up.width <= GRAPHED_CATCH_UP
+        steps = request.graphed_chain_steps() if graphed else None
+        if steps is not None:
+            tokens, top = self._call(self._chain(steps), *catch_up.inputs)
+            self._commit_catch_up(request, catch_up)
+            request.extend_tokens(tokens, top if request.record_confidence else None)
+            self._done = [end + steps - 1 for end in request.ends]
+            return request.draft()
+        run = self._graphed_catch_up() if graphed else self._catch_up_logits
+        logits = self._call(run, *catch_up.inputs)
+        self._commit_catch_up(request, catch_up)
+        request.extend(logits)
         while request.drafting:
-            active = request.active
-            logits = self.step(request.tokens, request.positions, request.valid)
-            positions = request.positions.tolist()
-            for b, on in enumerate(active):
-                if on:
-                    self._done[b] = positions[b] + 1
-            request.extend(logits)
+            for b, on in enumerate(request.active):
+                if on:  # the step reads the row's last draft, at position ends[b] - 1 + lengths[b]
+                    self._done[b] = request.ends[b] + request.lengths[b]
+            request.extend(self.step(request.tokens, request.positions, request.valid))
         return request.draft()
 
     def step(self, tokens: torch.Tensor, positions: torch.Tensor, valid: torch.Tensor | None) -> torch.Tensor:
         return self._step_fn(tokens, positions, valid)
+
+    def _call(self, fn: Callable[..., Any], *inputs: torch.Tensor) -> Any:
+        """Run a draft-LM function of tensors (a catch-up or a chain) on inputs on the model's device; a subclass
+        that keeps the draft LM elsewhere moves the inputs there and the outputs back."""
+        return fn(*inputs)
 
     def _step(self, tokens: torch.Tensor, positions: torch.Tensor, valid: torch.Tensor | None) -> torch.Tensor:
         return self._run(tokens[:, None], positions[:, None], None if valid is None else valid[:, None])[:, 0]
@@ -159,35 +195,80 @@ class DraftModelDrafter(Drafter):
         if width <= 0:
             return list(self._done)
         device = self._seen.device
-        anchor = torch.tensor(self._anchor, device=device)
+        anchor = device_tensor(self._anchor, device)
         positions = anchor[:, None] + torch.arange(width, device=device)
-        held = positions < torch.tensor(self._done, device=device)[:, None]
+        held = positions < device_tensor(self._done, device)[:, None]
         positions = positions.clamp(max=self._seen.shape[1] - 1)
         committed = request.seq.to(device).gather(1, positions.clamp(max=request.scratch))
         same = (self._seen.gather(1, positions) == committed) & held
         return (anchor + same.long().cumprod(1).sum(1)).tolist()
 
-    def _catch_up(self, request: DraftRequest) -> torch.Tensor:
-        """Process every active row's owed tokens and return the logits of its first draft ``[B, V]``."""
+    def _plan_catch_up(self, request: DraftRequest) -> _CatchUp:
+        """The owed tokens of every active row (``valid .. end - 1``), padded to the widest row."""
         active = request.active
         starts = [min(verified, end - 1) for verified, end in zip(self._verified(request), request.ends)]
         owed = [end - start if on else 0 for start, end, on in zip(starts, request.ends, active)]
         width = max(owed)
         device = request.device
         offsets = torch.arange(width, device=device)
-        start = torch.tensor(starts, device=device)
-        count = torch.tensor(owed, device=device)
+        start = device_tensor(starts, device)
+        count = device_tensor(owed, device)
         positions = start[:, None] + offsets
         valid = offsets < count[:, None]
         tokens = request.seq.gather(1, positions.clamp(max=request.scratch))
-        last = (count - 1).clamp(min=0)
-        logits = self._run(tokens, positions.masked_fill(~valid, 0), valid, keep=last[:, None])
-        for b, on in enumerate(active):
-            if on:
-                if owed[b] > 1:
-                    request.costs[b].record_footprint(CATCHUP, owed[b] - 1, starts[b], draft_footprint(self))
+        last = (count - 1).clamp(min=0)[:, None]
+        return _CatchUp(starts, owed, width, (tokens, positions.masked_fill(~valid, 0), valid, last))
+
+    def _commit_catch_up(self, request: DraftRequest, catch_up: _CatchUp) -> None:
+        """Record the catch-up's cost and move every active row's anchor to its end."""
+        for b, owed in enumerate(catch_up.owed):
+            if owed:
+                if owed > 1:
+                    request.costs[b].record_footprint(CATCHUP, owed - 1, catch_up.starts[b], draft_footprint(self))
                 self._done[b] = self._anchor[b] = request.ends[b]
-        return logits[:, 0]
+
+    def _catch_up_logits(self, tokens: torch.Tensor, positions: torch.Tensor, valid: torch.Tensor,
+                         last: torch.Tensor) -> torch.Tensor:
+        """Process the owed tokens ``[B, W]`` and return the logits of every row's first draft ``[B, V]``."""
+        return self._run(tokens, positions, valid, keep=last)[:, 0]
+
+    def _graphed_catch_up(self) -> Callable[..., Any]:
+        """:meth:`_catch_up_logits` replayed from a graph per width."""
+        if self._catch_up_fn is None:
+            run = weakref.WeakMethod(self._catch_up_logits)  # the decoder's graph pool holds it: no reference cycle
+            self._catch_up_fn = self._step_fn.graph(lambda *inputs: run()(*inputs))  # type: ignore[misc]
+        return self._catch_up_fn
+
+    def _chain(self, steps: int) -> Callable[..., Any]:
+        """The graphed catch-up followed by ``steps - 1`` draft steps, each choosing its token greedily on the
+        device: ``(tokens [B, steps], top probabilities [B, steps])``."""
+        if steps not in self._chains:
+            head = self.greedy_head()
+            advance = weakref.WeakMethod(self._advance)  # the decoder's graph pool holds the chain: no reference cycle
+
+            def chain(tokens: torch.Tensor, positions: torch.Tensor, valid: torch.Tensor,
+                      last: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                position = positions.gather(1, last)
+                token, top = head.select(advance()(tokens, positions, valid, last))  # type: ignore[misc]
+                drafted, tops = [token], [top]
+                for _ in range(steps - 1):
+                    position = position + 1
+                    token, top = head.select(advance()(token[:, None], position, None))  # type: ignore[misc]
+                    drafted.append(token)
+                    tops.append(top)
+                return torch.stack(drafted, 1), torch.stack(tops, 1)
+
+            self._chains[steps] = self._step_fn.graph(chain)
+        return self._chains[steps]
+
+    def greedy_head(self) -> GreedyHead:
+        """The greedy choice from the draft LM's final states: the fused LM-head kernel where the draft LM's head
+        allows it and its vocabulary fits the model's, else the arg-max of :meth:`_logits`."""
+        if self.draft_vocab <= self.vocab_size:
+            head = adapter_greedy_head(self.draft_runner.adapter)
+            if head is not None:
+                return head
+        return LogitsGreedyHead(self._logits)
 
     def _run(self, tokens: torch.Tensor, positions: torch.Tensor, valid: torch.Tensor | None,
              keep: torch.Tensor | None = None) -> torch.Tensor:
@@ -196,6 +277,12 @@ class DraftModelDrafter(Drafter):
         ``keep`` (``[B, K]`` indices into ``S``) computes the logits of those columns only (``[B, K, V]``): a
         catch-up over a long prompt then never materializes ``S`` rows of vocabulary-wide logits.
         """
+        return self._logits(self._advance(tokens, positions, valid, keep))
+
+    def _advance(self, tokens: torch.Tensor, positions: torch.Tensor, valid: torch.Tensor | None,
+                 keep: torch.Tensor | None = None) -> torch.Tensor:
+        """Read ``tokens`` ``[B, S]`` into the draft LM's cache and return its final states ``[B, S, d]`` (of the
+        columns ``keep`` only, ``[B, K, d]``, when given)."""
         assert self._cache is not None and self._seen is not None
         runner = self.draft_runner
         device = runner.adapter.device
@@ -211,10 +298,24 @@ class DraftModelDrafter(Drafter):
                                runner.adapter.num_layers)
         if keep is not None:
             hidden = hidden.gather(1, keep.to(hidden.device)[..., None].expand(-1, -1, hidden.shape[-1]))
-        logits = runner.logits(hidden).float()
+        return hidden
+
+    def _logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Float draft-LM logits of final states, cut or padded with ``-inf`` to the model's vocabulary."""
+        logits = self.draft_runner.logits(hidden).float()
         if self.draft_vocab > self.vocab_size:
             return logits[..., : self.vocab_size]
         if self.draft_vocab < self.vocab_size:
-            pad = logits.new_full((*logits.shape[:-1], self.vocab_size - self.draft_vocab), float("-inf"))
-            return torch.cat([logits, pad], -1)
+            return torch.nn.functional.pad(logits, (0, self.vocab_size - self.draft_vocab), value=float("-inf"))
         return logits
+
+
+@dataclass(frozen=True)
+class _CatchUp:
+    """The owed tokens of one proposal: per row its first owed position and count, the widest count, and the
+    padded inputs ``(tokens [B, W], positions [B, W], valid [B, W], last [B, 1])`` of the catch-up pass."""
+
+    starts: list[int]
+    owed: list[int]
+    width: int
+    inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]

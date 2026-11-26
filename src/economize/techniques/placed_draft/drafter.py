@@ -13,7 +13,6 @@ from ...runtime.graphs import StaticStep
 from ..draft_model.drafter import DraftModelDrafter
 
 if TYPE_CHECKING:
-    from ...decoding.request import DraftRequest
     from ...runtime import KVCache, LayerRunner
 
 __all__ = ["PlacedDraftModelDrafter"]
@@ -74,6 +73,9 @@ class PlacedDraftModelDrafter(DraftModelDrafter):
             logits = self._step_fn(tokens.to(device), positions.to(device), None if valid is None else valid.to(device))
             return logits.to(self.home)
 
-    def _catch_up(self, request: DraftRequest) -> torch.Tensor:
+    def _call(self, fn: Callable[..., Any], *inputs: torch.Tensor) -> Any:
         with self._on_draft():
-            return super()._catch_up(request).to(self.home)
+            out = fn(*(t.to(self.draft_device) for t in inputs))
+        if isinstance(out, tuple):
+            return tuple(t.to(self.home) for t in out)
+        return out.to(self.home)
