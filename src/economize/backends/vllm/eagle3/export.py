@@ -38,6 +38,7 @@ from ...exporters import DrafterExporter, register_exporter
 if TYPE_CHECKING:
     from typing_extensions import Unpack
 
+    from ....techniques._draft_layer.technique import DraftLayerTechnique
     from ....techniques.eagle3.technique import Eagle3Technique
     from ...exporters import ExportOptions
 
@@ -49,8 +50,8 @@ LAYER_ARCHITECTURE = "LlamaForCausalLM"
 SPECULATORS_ARCHITECTURE = "Eagle3Speculator"
 
 
-def _rope_parameters(technique: Eagle3Technique) -> dict[str, object]:
-    """The ``rope_parameters`` of the draft layer (transformers 5 layout)."""
+def _rope_parameters(technique: DraftLayerTechnique) -> dict[str, object]:
+    """The ``rope_parameters`` of a one-layer drafter's draft layer (transformers 5 layout; EAGLE-1/2 and EAGLE-3)."""
     config = technique.config
     if technique.rotary is not None:
         params: dict[str, object] = dict(config.rope_scaling or {})

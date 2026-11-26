@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- vLLM serves `eagle` (EAGLE-1/2) heads: the `"vllm/eagle"` exporter writes a one-layer Llama draft folder for
+  `method="eagle"`. A head without `fc` bias runs on vLLM's `EagleLlamaForCausalLM`, a head with one on
+  `EagleEconomizeLlamaForCausalLM`, which economize's vLLM plugin registers. Greedy decoding matches plain vLLM in
+  the GPU tests (`test_lossless_drafter[eagle]`, `[eagle_nobias]`). EAGLE-2's dynamic tree is served as a chain.
+- The `"sglang/eagle"` exporter writes the same head as SGLang's `LlamaForCausalLMEagle` folder (a zero `fc.bias`
+  when the head has none) for `speculative_algorithm="EAGLE"`. economize has not run it on SGLang, so
+  `backend_support` reports it as `untested`.
+- `SglangTechnique.verified`: an SGLang adapter written from SGLang's sources but never run there reports
+  `untested` instead of `real`.
+
+### Changed
+
+- The refusals of the SGLang drafters medusa, hydra, kangaroo, rest and suffix_decoding, of teal and lowrank on
+  SGLang, of draft_model_hier on vLLM and of eagle3 on TensorRT-LLM name the missing engine feature precisely
+  (SGLang's plugin registry takes a whole V2 worker; it has no registry for a custom linear method; vLLM runs a
+  draft model as one plain forward; TensorRT-LLM runs EAGLE-3 only in its PyTorch backend from Hugging Face folders).
+
 ## 0.7.1 (2026-11-25)
 
 ### Fixed

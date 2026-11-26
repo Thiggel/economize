@@ -138,8 +138,13 @@ model = economize.apply(
 
 ## Serving
 
-economize writes no vLLM or SGLang checkpoint for an EAGLE-1/2 head. The authors' heads run on vLLM's
-`method="eagle"` and on SGLang's EAGLE algorithm directly.
+A trained head is served by vLLM's EAGLE proposer. `economize.serving.to_vllm` writes the target, the drafter folder
+(a one-layer Llama draft config with the `fc` and `layers.0` tensors) and a plan with `method="eagle"`. A head with an
+`fc` bias, the default, runs on a subclass of vLLM's `EagleLlamaForCausalLM` that economize's vLLM plugin registers.
+vLLM verifies one chain per request, so an EAGLE-2 head drafts `num_speculative_tokens` steps of its most likely
+token. `to_sglang` writes the same head as SGLang's `LlamaForCausalLMEagle` folder for its `EAGLE` algorithm; that
+path has not been run on SGLang yet and is reported as untested. The authors' own heads run on both engines without
+economize.
 
 ## Configuration
 

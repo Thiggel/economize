@@ -69,8 +69,12 @@ Deviations and limits:
   `CheckpointFormatError`.
 - Tested against a reference forward written from the raw tensors of tiny heads in the official layout
   (`tests/techniques/test_drafter_eagle.py`); no real head was decoded in the tests (they need a 7-8B base model).
-- vLLM and SGLang serve the official heads with their own EAGLE methods; economize does not export an `eagle` head to
-  them (both serving tables list it as unsupported).
+- A trained head exports to vLLM (`method="eagle"`, exporter `"vllm/eagle"`) and to SGLang (`speculative_algorithm`
+  `EAGLE`, exporter `"sglang/eagle"`). vLLM runs a head without `fc` bias on its own `EagleLlamaForCausalLM` and a head
+  with one on economize's subclass (plugin); greedy decoding is lossless against plain vLLM in the GPU tests. SGLang's
+  `LlamaForCausalLMEagle` always has an `fc` bias, so a head without one is written with zeros; the SGLang path has
+  not been run by economize and is reported as untested. Both engines verify a chain, so EAGLE-2's dynamic tree is
+  served as `num_speculative_tokens` draft steps. A head trained with `zero_source_first=True` is refused.
 
 ## EAGLE-3 (`eagle3`)
 

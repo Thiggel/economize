@@ -3,10 +3,13 @@
 They are registered so that :func:`~economize.backends.sglang.serving.to_sglang` refuses them before writing
 anything. Three groups:
 
-* drafters SGLang has no proposer for: its speculative algorithms are EAGLE / EAGLE3 (with economize's draft model
-  plugged in), NEXTN, STANDALONE, NGRAM and DFLASH, with no hook for a custom proposer;
+* drafters SGLang has no proposer for: its built-in speculative algorithms are EAGLE / EAGLE3 (with economize's
+  draft model plugged in; NEXTN is an alias of EAGLE), STANDALONE, NGRAM, DFLASH, UNO, DSPARK and FROZEN_KV_MTP.
+  Its plugin registry (``SpeculativeAlgorithm.register``) takes a whole speculative worker of its V2 scheduler, and
+  economize registers none: such a worker is written against SGLang's scheduler internals and is not served until
+  it has run there;
 * KV-cache compression beyond an fp8 cache dtype and activation sparsity, which need an attention backend or a
-  linear method SGLang does not let a plugin register;
+  linear method SGLang has no registry for (its quantization methods are a fixed table of built-in configs);
 * per-token dynamic depth inside the target's forward, which a batched, CUDA-graph-captured forward cannot express.
 """
 
@@ -22,28 +25,34 @@ _HF = "; stays HF-only"
 #: ``technique -> (role, reason)``: why SGLang cannot serve it.
 UNSUPPORTED: dict[str, tuple[Role, str]] = {
     # ---- drafters without an SGLang proposer ----
-    "rest": (Role.DRAFTER, "retrieval drafting from a datastore: SGLang's NGRAM proposer matches a trie of the "
-                           "request and an optional corpus, not REST's suffix-array datastore" + _VLLM),
-    "suffix_decoding": (Role.DRAFTER, "SGLang has no suffix-tree proposer (vLLM's suffix method)" + _VLLM),
+    "rest": (Role.DRAFTER, "retrieval drafting from a token datastore: SGLang's NGRAM proposer can add an external "
+                           "corpus (a JSONL text file it tokenizes itself into a suffix automaton), but it always "
+                           "merges that corpus with the request's own n-gram trie and drafts the automaton's "
+                           "continuation, not REST's frequency trie over up to k occurrences of the longest matching "
+                           "span of economize's suffix-array datastore" + _VLLM),
+    "suffix_decoding": (Role.DRAFTER, "SGLang 0.5.21 has no suffix-tree proposer (vLLM's suffix method); its "
+                                      "NGRAM trie drafts fixed-budget BFS / probability matches, not suffix "
+                                      "decoding's frequency-scored trees of adaptive length" + _VLLM),
     "lookahead": (Role.DRAFTER, "Jacobi / lookahead decoding needs n-gram pools filled by the verifier's own "
                                 "guesses; SGLang's NGRAM proposer has no such pool" + _HF),
     "draft_model_hier": (Role.DRAFTER, "hierarchical drafting accelerates the draft LM with economize techniques "
                                        "of its own, while SGLang's STANDALONE proposer runs the draft LM as one plain "
                                        "forward per draft token; a quantized draft LM alone serves as draft_model"
                                        + _HF),
-    "kangaroo": (Role.DRAFTER, "Kangaroo drafts with its own adapter model over the target's shallow layers, a "
-                               "draft model class SGLang's EAGLE worker does not provide" + _VLLM),
+    "kangaroo": (Role.DRAFTER, "Kangaroo drafts with its own adapter (an attention layer with its own KV cache "
+                               "over the state after the target's layer l, then the target's LM head); economize's "
+                               "SGLang draft model (EconomizeJumpForCausalLM) hosts the jump path and its readout, "
+                               "and has no SGLang attention layer for the adapter" + _VLLM),
     "knapspec": (Role.DRAFTER, "KnapSpec picks the skipped layers per context during decoding; SGLang's draft "
                                "model has a fixed layer list" + _VLLM),
     "hidden_transfer": (Role.DRAFTER, "Hidden Transfer drafts several tokens in one target pass from transferred "
                                       "pseudo states; SGLang has no parallel-draft proposer" + _VLLM),
-    "hydra": (Role.DRAFTER, "Hydra's sequential heads form a Medusa-style proposer; SGLang 0.5.21 has no Medusa "
-                            "proposer" + _VLLM),
+    "hydra": (Role.DRAFTER, "Hydra's sequential heads form a Medusa-style proposer; SGLang 0.5.21 ships no Medusa "
+                            "proposer and economize registers no plugin worker for one" + _VLLM),
     "redrafter": (Role.DRAFTER, "ReDrafter's recurrent drafter with beam search is no SGLang speculative "
                                 "algorithm" + _VLLM),
-    "eagle": (Role.DRAFTER, "economize writes no SGLang checkpoint for an EAGLE-1/2 head yet; an official "
-                            "yuhuili/EAGLE-* head runs on SGLang's own EAGLE algorithm without economize"),
-    "medusa": (Role.DRAFTER, "SGLang 0.5.21 has no Medusa proposer (heads on the target's last state)" + _VLLM),
+    "medusa": (Role.DRAFTER, "SGLang 0.5.21 ships no Medusa proposer (heads on the target's last state) and "
+                             "economize registers no plugin worker for one" + _VLLM),
     "pard": (Role.DRAFTER, "PARD drafts all tokens in one parallel pass of a draft LM with mask tokens; SGLang's "
                            "STANDALONE proposer drafts autoregressively" + _VLLM),
     "hybrid": (Role.DRAFTER, "a lookup with a model fallback needs two proposers in one engine; SGLang runs one "
@@ -68,8 +77,9 @@ UNSUPPORTED: dict[str, tuple[Role, str]] = {
     "minference": (Role.FORWARD, "MInference attends every long prompt over a sparse per-head pattern fitted at "
                                  "prefill; SGLang's attention backends have no hook for a per-head sparse prefill "
                                  "pattern" + _HF),
-    "teal": (Role.FORWARD, "TEAL's activation sparsity runs as a linear method; SGLang has no plugin point for a "
-                           "custom linear method" + _VLLM),
+    "teal": (Role.FORWARD, "TEAL's activation sparsity runs as a linear method; SGLang 0.5.21 has no registry for "
+                           "a custom linear method (its quantization methods are a fixed table of built-in configs)"
+                           + _VLLM),
     # ---- per-token computation inside the target's forward ----
     "draft_with": (Role.DRAFTER, "a draft view runs its held techniques on copies of the decoder layers next to the "
                                  "exact verifier layers, which SGLang's model runner does not build" + _HF),

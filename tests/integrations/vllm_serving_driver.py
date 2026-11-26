@@ -100,6 +100,7 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
     from economize.techniques.dflash import DFlashConfig
     from economize.techniques.draft_model.config import DraftModelConfig
     from economize.techniques.dynamic_depth import DmtdConfig, FreeConfig, HiddenTransferConfig
+    from economize.techniques.eagle import EagleConfig
     from economize.techniques.eagle3 import Eagle3Config
     from economize.techniques.early_exit import EarlyExitConfig
     from economize.techniques.frspec import FRSpecConfig
@@ -142,6 +143,14 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
         model = economize.apply(base, *extra, Eagle3Config())
         _perturbed(model.techniques["eagle3"], 0.02)
         return model
+
+    def eagle(fc_bias: bool) -> Callable[[Any, Any, argparse.Namespace], Any]:
+        def build(base: Any, tok: Any, args: argparse.Namespace) -> Any:
+            model = economize.apply(base, EagleConfig(fc_bias=fc_bias))
+            _perturbed(model.techniques["eagle"], 0.02)
+            return model
+
+        return build
 
     def frspec(base: Any, tok: Any, args: argparse.Namespace) -> Any:
         ids = tuple(range(base.config.vocab_size // 4))
@@ -249,6 +258,9 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
         "suffix_datastore": lambda base, tok, args: economize.apply(
             base, SuffixDecodingConfig(datastore=_datastore(base, tok, args), max_spec_tokens=4)),
         "eagle3": eagle3,
+        # EAGLE-1/2: economize's plugin model (fc bias), and vLLM's own EagleLlamaForCausalLM (no fc bias)
+        "eagle": eagle(True),
+        "eagle_nobias": eagle(False),
         "frspec": frspec,
         "medusa": medusa,
         "dflash": dflash(("sliding_attention",) * 2),

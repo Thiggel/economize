@@ -23,9 +23,6 @@ __all__ = ["UNSUPPORTED"]
 
 #: ``technique -> (role, reason)``: why vLLM cannot serve it, and what a vLLM version would take.
 UNSUPPORTED: dict[str, tuple[Role, str]] = {
-    # ---- drafters without an exporter ----
-    "eagle": (Role.DRAFTER, "economize writes no vLLM checkpoint for an EAGLE-1/2 head yet; an official "
-                            "yuhuili/EAGLE-* head runs on vLLM's own method='eagle' without economize"),
     # ---- two speculative methods in one engine ----
     "hybrid": (Role.DRAFTER, "a hybrid's fallback is a model drafter (HybridConfig refuses token-level ones). vLLM "
                              "0.30 builds one drafter per engine from speculative_config.method, and the one "
@@ -35,9 +32,10 @@ UNSUPPORTED: dict[str, tuple[Role, str]] = {
                              "fallback reads the target's hidden states. Serve the lookup or the fallback alone"),
     "draft_model_hier": (Role.DRAFTER, "hierarchical drafting accelerates the draft LM with economize techniques of "
                                        "its own (an EAGLE-3 or early-exit drafter inside the draft LM), and "
-                                       "vLLM 0.30 runs a draft model as one plain forward per draft token; a "
-                                       "quantized draft LM alone serves as draft_model with the quantized "
-                                       "checkpoint; stays HF-only"),
+                                       "vLLM 0.30 runs a draft model as one plain forward of all its layers per "
+                                       "draft token, with one proposer per engine, so no drafter can run inside "
+                                       "the draft LM; a draft LM with weight techniques only (quantized, pruned) "
+                                       "serves as draft_model from its saved checkpoint; stays HF-only"),
     "union": (Role.DRAFTER, "a union runs several drafters per request and verifies their merged token tree in one "
                             "pass; vLLM 0.30 builds one drafter per engine from speculative_config.method. Serve "
                             "one member alone"),
