@@ -4,7 +4,7 @@ Each runs as the plugin draft model :class:`~economize.backends.sglang.model.Eco
 ``speculative_algorithm=EAGLE3``: the target captures the states the drafter reads, the draft model runs its own
 copies of the jump-path layers in SGLang's draft KV cache, and SGLang verifies the drafts greedily (lossless).
 The draft folder is written by the SGLang exporters of :mod:`economize.backends.sglang.export` from the base as it
-is served (densified weight techniques included).
+is served (weight techniques included).
 """
 
 from __future__ import annotations
@@ -62,8 +62,8 @@ class JumpFormatSglang(SglangTechnique):
         if _ct_quantized(builder) and str(spec.config.adaptation) != "full":
             raise UnsupportedBackendError(
                 f"{self.technique!r} on a compressed-tensors base: SGLang's draft model loads dense copies of the "
-                "draft path's layers, and the served base holds packed codes; quantize with format='fake' "
-                "(densified) or serve on vLLM, whose drafter shares the quantized target layers")
+                "draft path's layers, and the served base holds packed codes; use adaptation='full' or serve on "
+                "vLLM, whose drafter shares the quantized target layers")
 
     def contribute(self, technique: Technique, builder: SglangPlanBuilder) -> None:
         builder.set_speculative("EAGLE3", None, owner=self.technique)

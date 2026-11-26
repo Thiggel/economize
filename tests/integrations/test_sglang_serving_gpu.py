@@ -12,7 +12,6 @@ cache); each recipe runs in its own process (:mod:`sglang_serving_driver`).
   perturbed EAGLE-3 head) check that whatever they propose is verified correctly. ``ECONOMIZE_SGLANG_TEST_RUN``
   (a trained jump run of the target) also checks that its drafts are accepted, which only holds when the draft
   model computes the jump step of the economize runtime.
-* Fake quantization is served densified: the dequantized base is the target, and the drafter's layers are its copies.
 * The fp8 KV cache must give the first token of plain SGLang of the same dtype and agree with it on a prefix.
 """
 
@@ -124,13 +123,6 @@ def test_lossless_drafter(workdir: Path, plain: dict[str, Any], recipe: str) -> 
     assert result["plan"]["server_args"]["speculative_algorithm"]
     _lossless(result, plain)
     assert _accept_length(result) >= 1.0
-
-
-def test_fake_quant_with_jump(workdir: Path) -> None:
-    """The dequantized base is the target; the jump drafter's layers are its copies (densified)."""
-    quantized = _decode(workdir, "quant_jump")
-    assert quantized["plan"]["techniques"] == {"quant": "densified", "jump": "plugin"}
-    assert _accept_length(quantized) >= 1.0
 
 
 @pytest.mark.skipif(RUN is None, reason="set ECONOMIZE_SGLANG_TEST_RUN to a trained jump run of the target")

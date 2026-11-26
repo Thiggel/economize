@@ -52,7 +52,6 @@ def _recipes() -> dict[str, Callable[[Any, argparse.Namespace], Any]]:
     from economize.techniques.jump import JumpConfig
     from economize.techniques.kv_quant.fp8 import FP8KVConfig
     from economize.techniques.lookup.config import LookupConfig
-    from economize.techniques.quant.config import QuantConfig
 
     def plain(base: Any, args: argparse.Namespace) -> Any:
         return economize.apply(base)
@@ -90,8 +89,6 @@ def _recipes() -> dict[str, Callable[[Any, argparse.Namespace], Any]]:
         "lookup": lambda base, args: economize.apply(base, LookupConfig(max_ngram=4, min_ngram=2)),
         "draft_model": lambda base, args: economize.apply(base, DraftModelConfig(model=args.model,
                                                                                  dtype=args.dtype)),
-        "quant_jump": drafter("jump", JumpConfig(target_layer=12, source_layer=18), 0.005,
-                              QuantConfig(format="int4", group_size=32)),
         "kv_fp8": lambda base, args: economize.apply(base, FP8KVConfig()),
         "trained": trained,
         "gemma4_assistant": assistant,

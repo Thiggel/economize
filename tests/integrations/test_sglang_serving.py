@@ -253,19 +253,11 @@ def test_fp8_kv_cache(tiny_dir: Path, tmp_path: Path) -> None:
     assert plan.server_args["kv_cache_dtype"] == "fp8_e4m3" and plan.techniques == {"kv_fp8": "native"}
 
 
-def test_fake_quant_with_jump_writes_the_dequantized_base(tiny_dir: Path, tmp_path: Path) -> None:
-    model = economize.apply(_base(tiny_dir), QuantConfig(format="int4", group_size=32, backend="fake"), JUMP)
-    perturb(model.techniques["jump"], 0.02, seed=1)
-    plan = to_sglang(model, tmp_path / "out")
-    assert plan.model_path == str(tmp_path / "out" / "model") and plan.tokenizer == str(tiny_dir)
-    assert plan.techniques == {"quant": "densified", "jump": "plugin"}
-    torch.testing.assert_close(_base(Path(plan.model_path))(TOKENS).logits, _logits(model), atol=1e-5, rtol=1e-5)
-    # the drafter's layer copies are the served (dequantized) weights
-    tensors = load_file(tmp_path / "out" / "drafter" / "model.safetensors")
-    served = load_file(next((tmp_path / "out" / "model").glob("*.safetensors")))
-    layer = JumpSglangExporter().spec(model.techniques["jump"]).jump_layers[0]
-    torch.testing.assert_close(tensors["model.layers.0.mlp.up_proj.weight"],
-                               served[f"model.layers.{layer - 1}.mlp.up_proj.weight"])
+def test_dequantized_weights_are_refused(tiny_dir: Path, tmp_path: Path) -> None:
+    model = economize.apply(_base(tiny_dir), QuantConfig(format="int4", group_size=32, backend="reference"), JUMP)
+    with pytest.raises(UnsupportedBackendError, match="SGLang cannot serve the 'quant' technique"):
+        to_sglang(model, tmp_path / "out")
+    assert not (tmp_path / "out" / "model").exists()
 
 
 # ---- open-closed --------------------------------------------------------------------------------------------------

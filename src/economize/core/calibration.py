@@ -25,6 +25,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
 
@@ -48,8 +49,10 @@ __all__ = [
     "Observer",
     "Propagation",
     "SquaredNormObserver",
+    "calibration_pass",
     "calibration_source",
     "capture_inputs",
+    "in_calibration_pass",
     "layer_device",
     "layer_types",
     "linear_modules",
@@ -66,6 +69,31 @@ Propagation = Literal["transformed", "original"]
 O = TypeVar("O", bound="Observer")
 M = TypeVar("M", bound=nn.Module)
 T = TypeVar("T")
+
+
+# ---- the attach-time pass ------------------------------------------------------------------------------------------
+
+_CALIBRATING: ContextVar[bool] = ContextVar("economize_calibration_pass", default=False)
+
+
+@contextmanager
+def calibration_pass() -> Iterator[None]:
+    """Mark the forward passes inside as calibration (``economize.apply`` attaches every technique inside one).
+
+    A calibration pass measures statistics of the model's function; it is not inference. A backend that refuses to
+    run its weights in PyTorch for inference (the export-only ``"compressed-tensors"`` quantization backend) still
+    runs them here, so a technique stacked on it (FP8 KV scales, TEAL thresholds) calibrates on the quantized model.
+    """
+    token = _CALIBRATING.set(True)
+    try:
+        yield
+    finally:
+        _CALIBRATING.reset(token)
+
+
+def in_calibration_pass() -> bool:
+    """Whether the caller runs inside :func:`calibration_pass`."""
+    return _CALIBRATING.get()
 
 
 # ---- calibration data ----------------------------------------------------------------------------------------------

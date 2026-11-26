@@ -26,26 +26,27 @@ __all__ = ["DepthPruneConfig", "PruneConfig"]
 
 @dataclass(frozen=True)
 class PruneConfig(TechniqueConfig):
-    """Unstructured or N:M weight pruning of the linear maps of the decoder layers.
+    """2:4 weight pruning of the linear maps of the decoder layers, stored as semi-structured sparse tensors.
+
+    The pruned weights are held by ``torch.sparse`` semi-structured tensors (CUDA sm80+, fp16/bf16), which keep
+    half the values and run on sparse tensor cores. 2:4 is the one pattern a sparse kernel runs, so other N:M
+    patterns, unstructured fractions and ``semi_structured=False`` (masked dense weights, the same function at the
+    dense model's memory and cost) are refused when the config is built.
 
     Args:
         method: Registered criterion: ``"wanda"`` (default), ``"sparsegpt"`` or ``"magnitude"``.
-        sparsity: An N:M pattern (``"2:4"``, the default: at most 2 nonzeros in every 4 consecutive input weights)
-            or a fraction of weights removed (``0.5``, unstructured).
+        sparsity: ``"2:4"`` (the default and the only accepted pattern: at most 2 nonzeros in every 4 consecutive
+            input weights).
         targets: Globs over linear-module names inside a layer (``"self_attn.*"``, ``"mlp.down_proj"``).
         exclude: Globs removed from ``targets``.
         layers: 1-indexed layers to prune; empty means all.
-        blocksize: SparseGPT column block (a multiple of M for N:M).
+        blocksize: SparseGPT column block (a multiple of 4).
         percdamp: SparseGPT relative Hessian damping.
-        semi_structured: How the pruned weights are stored. ``None`` (the default) stores 2:4 weights as
-            ``torch.sparse`` semi-structured tensors (CUDA sm80+, fp16/bf16), which run on sparse tensor cores and
-            hold half the values; ``True`` asks for the same explicitly. ``False`` keeps the masked dense weights:
-            the simulated reference (same function, no memory or speed saving), and the only storage for
-            unstructured and other N:M patterns, which no sparse kernel runs (:meth:`PruneTechnique.unsupported_for
-            <economize.techniques.prune.PruneTechnique.unsupported_for>` refuses them otherwise).
+        semi_structured: ``None`` (the default) or ``True``: the 2:4 weights are stored semi-structured. ``False``
+            is refused (it would keep masked dense weights); the field stays so that saved configs load.
         semi_structured_kernel: Registered storage kernel for the 2:4 weights
             (:data:`~economize.techniques.prune.SEMI_STRUCTURED_KERNELS`): ``"default"`` (PyTorch's choice),
-            ``"cusparselt"``, ``"cutlass"``, ``"dense"`` or ``"auto"`` (fastest per weight shape at decode sizes).
+            ``"cusparselt"``, ``"cutlass"`` or ``"auto"`` (the faster of the two per weight shape at decode sizes).
         offload: Keep calibration activations on the CPU between layers.
 
     ``blocksize`` and ``percdamp`` are method options (:attr:`method_options`): a method that does not read one
@@ -55,6 +56,9 @@ class PruneConfig(TechniqueConfig):
     technique: ClassVar[str] = "prune"
     #: Fields only some criteria read.
     method_options: ClassVar[tuple[str, ...]] = ("blocksize", "percdamp")
+    #: Whether the config may keep masked dense weights (other patterns, ``semi_structured=False``). Only the
+    #: numerical reference of the test suite sets it; every user config stores 2:4 weights semi-structured.
+    _masked_dense: ClassVar[bool] = False
 
     method: str = "wanda"
     sparsity: float | str = "2:4"
@@ -80,7 +84,19 @@ class PruneConfig(TechniqueConfig):
         method = PRUNE_METHODS.get(self.method)
         check_options(self, f"method={self.method!r}", method.options, self.method_options)
         method.check_config(self)
-        if self.semi_structured and not _is_2_4(pattern):
+        if not self._masked_dense:
+            if not _is_2_4(pattern):
+                raise ConfigError(
+                    f"sparsity={self.sparsity!r}: only 2:4 pruning has a sparse kernel (semi-structured tensors on "
+                    "sparse tensor cores); other N:M patterns and unstructured sparsity would keep masked dense "
+                    "weights with no memory or speed saving. Use sparsity='2:4'"
+                )
+            if self.semi_structured is False:
+                raise ConfigError(
+                    "semi_structured=False would keep masked dense weights (no memory or speed saving); 2:4 weights "
+                    "are always stored semi-structured (leave semi_structured unset)"
+                )
+        elif self.semi_structured and not _is_2_4(pattern):
             raise ConfigError(f"semi_structured needs sparsity '2:4', got {self.sparsity!r}")
         from .semi_kernels import SEMI_STRUCTURED_KERNELS
 
@@ -106,17 +122,6 @@ class PruneConfig(TechniqueConfig):
         if self.semi_structured is not None:
             return self.semi_structured
         return _is_2_4(self.pattern)
-
-    @property
-    def reference(self) -> bool:
-        """Whether this is the explicit simulated reference (``semi_structured=False``: masked dense weights).
-
-        Returns
-        -------
-        bool
-            ``True`` only for ``semi_structured=False``.
-        """
-        return self.semi_structured is False
 
     def validate(self, adapter: ArchAdapter) -> None:
         check_layers(self.layers, adapter)

@@ -27,6 +27,7 @@ from economize.techniques.quant import (
     smoothquant_scales,
 )
 from economize.techniques.quant import activations as act
+from economize.techniques.quant._reference import dequantized_forward
 from economize.techniques.quant.smoothquant import AbsMaxObserver, smooth_layer
 
 HAS_CT = importlib.util.find_spec("compressed_tensors") is not None
@@ -116,7 +117,7 @@ def test_smoothquant_w8a8_beats_round_to_nearest_w8a8(tiny_factory, adapter_of, 
     errors = {}
     for method in ("rtn", "smoothquant"):
         model = copy.deepcopy(base)
-        quantize_model(adapter_of(model), QuantConfig(method=method, backend="fake", **W8A8), token_batches(calib))
+        quantize_model(adapter_of(model), QuantConfig(method=method, backend="reference", **W8A8), token_batches(calib))
         errors[method] = (model(held_out).logits - reference).pow(2).mean().item()
     assert errors["smoothquant"] < 0.5 * errors["rtn"]
 
@@ -124,7 +125,8 @@ def test_smoothquant_w8a8_beats_round_to_nearest_w8a8(tiny_factory, adapter_of, 
 def test_smoothquant_quantizes_the_smoothed_weights(tiny2, adapter_of, calib) -> None:
     smoothed = copy.deepcopy(tiny2)
     _smooth_only(smoothed, adapter_of, calib, alpha=0.5)
-    quantize_model(adapter_of(tiny2), QuantConfig(method="smoothquant", backend="fake", **W8A8), token_batches(calib))
+    reference = QuantConfig(method="smoothquant", backend="reference", **W8A8)
+    quantize_model(adapter_of(tiny2), reference, token_batches(calib))
     for index in (0, 1):
         expected = linear_modules(adapter_of(smoothed), smoothed.model.layers[index])
         for name, module in linear_modules(adapter_of(tiny2), tiny2.model.layers[index]).items():
@@ -153,7 +155,7 @@ def test_activation_schemes_quantize_per_token(name: str) -> None:
 
 def test_fake_backend_hook_quantizes_the_inputs(tiny2, adapter_of, held_out) -> None:
     quantize_model(adapter_of(tiny2), QuantConfig(format="int8", group_size=None, symmetric=True, activations="int8",
-                                                  backend="fake"))
+                                                  backend="reference"))
     module = tiny2.model.layers[0].mlp.down_proj
     x = torch.randn(4, module.in_features)
     expected = F.linear(ACTIVATION_SCHEMES.get("int8").fake(x), module.weight)
@@ -164,7 +166,7 @@ def test_fake_backend_hook_quantizes_the_inputs(tiny2, adapter_of, held_out) -> 
 
 
 def test_activation_hooks_are_removed_when_quantization_fails(tiny2, adapter_of, monkeypatch) -> None:
-    backend = QUANT_BACKENDS.get("fake")
+    backend = QUANT_BACKENDS.get("reference")
     original = backend.apply
     calls = []
 
@@ -178,7 +180,7 @@ def test_activation_hooks_are_removed_when_quantization_fails(tiny2, adapter_of,
     reference = [p.clone() for p in tiny2.parameters()]
     with pytest.raises(RuntimeError, match="kernel conversion"):
         quantize_model(adapter_of(tiny2), QuantConfig(format="int8", group_size=None, symmetric=True,
-                                                      activations="int8", backend="fake"))
+                                                      activations="int8", backend="reference"))
     for module in tiny2.modules():
         assert not module._forward_pre_hooks and act.activation_scheme_of(module) is None
     assert all(torch.equal(a, b) for a, b in zip(reference, tiny2.parameters(), strict=True))
@@ -230,7 +232,7 @@ def test_torchao_w8a8_runs_int_mm(tiny_factory, adapter_of, calib, held_out, mon
     base = _outlier_model(tiny_factory)
     reference = base(held_out).logits
     errors = {}
-    for backend in ("fake", "torchao"):
+    for backend in ("reference", "torchao"):
         model = copy.deepcopy(base)
         config = QuantConfig(method="smoothquant", backend=backend, **W8A8)
         quantize_model(adapter_of(model), config, token_batches(calib))
@@ -238,7 +240,7 @@ def test_torchao_w8a8_runs_int_mm(tiny_factory, adapter_of, calib, held_out, mon
     assert type(model.model.layers[0].mlp.up_proj.weight).__name__ == "Int8Tensor"
     assert act.activation_scheme_of(model.model.layers[0].mlp.up_proj).name == "int8"
     assert calls and set(calls) == {torch.int8}
-    assert errors["torchao"] < 3 * errors["fake"] and errors["fake"] < 3 * errors["torchao"]
+    assert errors["torchao"] < 3 * errors["reference"] and errors["reference"] < 3 * errors["torchao"]
 
 
 @pytest.mark.skipif(not HAS_CT, reason="needs compressed-tensors")
@@ -272,13 +274,16 @@ def test_w8a8_exports_input_activations(tmp_path: Path, fmt: str, activations: s
     logits = reloaded(ids).logits  # the first forward decompresses the int8 / fp8 weights
     ours, theirs = model.state_dict(), reloaded.state_dict()
     assert all(torch.equal(value, theirs[key]) for key, value in ours.items())
-    if fmt == "int8":
-        def ct_int8(_module: nn.Module, args: tuple) -> tuple:
-            scale = args[0].abs().amax(-1, keepdim=True) / 127.5
-            return (torch.round(args[0] / scale).clamp(-128, 127) * scale,)
+    def ct_int8(_module: nn.Module, args: tuple) -> tuple:
+        scale = args[0].abs().amax(-1, keepdim=True) / 127.5
+        return (torch.round(args[0] / scale).clamp(-128, 127) * scale,)
 
-        for module in model.modules():
-            if act.activation_scheme_of(module) is not None:
-                act.uninstall(module)
+    # the export-only backend only marks the scheme; the reference emulates it on the dequantized weights
+    for module in model.modules():
+        if act.activation_scheme_of(module) is not None:
+            if fmt == "int8":
                 module.register_forward_pre_hook(ct_int8)
-    torch.testing.assert_close(logits, model(ids).logits, atol=1e-5, rtol=1e-5)
+            else:
+                act.install(module, activations)
+    with dequantized_forward():
+        torch.testing.assert_close(logits, model(ids).logits, atol=1e-5, rtol=1e-5)

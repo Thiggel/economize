@@ -19,7 +19,7 @@ economize                  vLLM 0.30 (``speculative_config``)
 ``dflash``                 ``method="dflash"`` (:class:`~economize.backends.vllm.dflash.DFlashVllmExporter`)
 ``jump``                   economize's vLLM plugin (``EconomizeJumpEagle3`` through ``method="eagle3"``)
 ``frspec`` over ``eagle3``  ``method="eagle3"`` with ``draft_vocab_size``, ``d2t`` and the head rows of the ids
-``draft_quant``            ``backend="fake"`` only: the drafter's dequantized weights, served dense
+``draft_quant``            refused (the drafter exports write dense float weights)
 =========================  ==================================================================================
 
 Model-based proposers draft by sampling when the plan samples (``draft_sample_method="probabilistic"``); the
@@ -33,7 +33,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
@@ -59,14 +59,12 @@ if TYPE_CHECKING:
     from ....techniques.medusa.config import MedusaConfig
     from ....techniques.pard.technique import PardTechnique
     from ....techniques.placed_draft.config import PlacedDraftModelConfig
-    from ....techniques.quant.config import DraftQuantConfig
     from ....techniques.rest.config import RestConfig
     from ....techniques.suffix_decoding.config import SuffixDecodingConfig
     from ....techniques.vendor_mtp.config import VendorMTPConfig
     from ....techniques.vendor_mtp.technique import VendorMTPTechnique
 
 __all__ = [
-    "DRAFT_QUANT_FAKE",
     "DRAFT_QUANT_REASON",
     "DraftModelVllm",
     "DraftQuantVllm",
@@ -112,12 +110,10 @@ def _model_spec(builder: PlanBuilder, method: str, drafter: str | Path | None, *
 #: Why the vLLM and SGLang exports refuse a drafter quantized with a kernel backend (``{engine}`` is the engine).
 DRAFT_QUANT_REASON = (
     "the drafter exports ({engine}'s EAGLE-3, Medusa and DFlash heads, economize's self-drafter plugin) write dense "
-    "float weights, and {engine} has no checkpoint format economize writes for a quantized hidden-state drafter; "
-    "backend='fake' serves the rounded drafter dense (simulated), and a separate draft LM is quantized with "
-    "quant on the draft model itself"
+    "float weights, and {engine} has no checkpoint format economize writes for a quantized hidden-state drafter, "
+    "so the quantized drafter would run at dense cost; run draft_quant with the transformers backend, or quantize a "
+    "separate draft LM with quant on the draft model itself"
 )
-#: What the vLLM and SGLang exports serve for ``draft_quant(backend="fake")``.
-DRAFT_QUANT_FAKE = "the drafter is exported with its rounded (dequantized) weights in the dense dtype"
 
 
 class _Drafter(VllmTechnique):
@@ -551,8 +547,8 @@ class JumpVllm(_Exported):
         if adaptation == "lora" and _ct_quantized(builder):
             raise UnsupportedBackendError(
                 "a jump drafter with adaptation='lora' merges its updates into copies of the jump-path layers, "
-                "which vLLM holds as compressed-tensors codes: use backend='fake', or adaptation='frozen' or 'full' "
-                "(full copies are served dense next to the quantized target)"
+                "which vLLM holds as compressed-tensors codes: use adaptation='frozen' or 'full' (full copies are "
+                "served dense next to the quantized target)"
             )
 
     def needs_dense_linears(self, technique: Technique, builder: PlanBuilder) -> str | None:
@@ -642,37 +638,9 @@ class FRSpecVllm(_Drafter):
 
 @register_vllm_technique
 class DraftQuantVllm(VllmTechnique):
-    """``draft_quant``: the drafter's weights are rounded in place, so the drafter export writes them as they are."""
+    """``draft_quant``: refused (the drafter exports write dense float weights, see :data:`DRAFT_QUANT_REASON`)."""
 
     technique = "draft_quant"
     role = Role.DRAFT_OPTION
     support = Support.UNSUPPORTED
     reason = DRAFT_QUANT_REASON.format(engine="vLLM")
-    #: Quantization backend -> how vLLM serves the quantized drafter. Only the explicit ``fake`` reference has a
-    #: path (its rounded weights, served dense); a kernel backend that gains a quantized drafter export registers
-    #: its level here.
-    levels: ClassVar[dict[str, Support]] = {"fake": Support.DENSIFIED}
-
-    def level(self, technique: Configured) -> Support:
-        return self.levels.get(str(cast("DraftQuantConfig", technique.config).backend), Support.UNSUPPORTED)
-
-    def reason_of(self, technique: Configured) -> str:
-        """What vLLM serves for the configured backend, or why it refuses it.
-
-        Parameters
-        ----------
-        technique : Configured
-            The technique, or any object with its ``config``.
-
-        Returns
-        -------
-        str
-            The reason shown by :func:`economize.backend_support`.
-        """
-        if self.level(technique) is Support.DENSIFIED:
-            return DRAFT_QUANT_FAKE
-        return self.reason
-
-    def contribute(self, technique: Technique, builder: PlanBuilder) -> None:
-        builder.note(self.technique, "the drafter runs the rounded weights in the dense dtype: same drafts, no "
-                                     "memory or speed saving")

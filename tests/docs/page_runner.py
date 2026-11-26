@@ -12,8 +12,8 @@ and are invisible on the rendered page:
 
 The rewrites change sizes and devices, never an economize call, with one exception: the defaults of ``quant``,
 ``draft_quant``, ``prune``, ``teal``, ``cats`` and ``dejavu`` need GPU kernels (int4 GEMMs, 2:4 sparse tensor cores,
-sparse Triton GEMVs), so the CPU run swaps them for their simulated references (``backend="fake"``,
-``semi_structured=False``, ``backend="dense"``), which compute the same numbers.
+sparse Triton GEMVs), so the CPU run swaps them for the dense references of the test suite (``backend="reference"``
+from ``tests/references.py``, :class:`MaskedPruneConfig`, ``backend="dense"``), which compute the same numbers.
 """
 
 from __future__ import annotations
@@ -26,6 +26,9 @@ import traceback
 import types
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/, for a direct run of this file
+from references import MaskedDraftPruneConfig, MaskedPruneConfig  # also registers backend="reference"
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
@@ -73,8 +76,9 @@ SUBSTITUTIONS: list[tuple[str, str]] = [
     # The default sparse kernels need CUDA; on a CPU the pages run the masked dense reference (same numbers).
     (r"\b(TealConfig|CatsConfig|DejaVuConfig)\((?!.*backend=)", r'\1(backend="dense", '),
     # The GPU-kernel defaults of the weight compressions, replaced by their references (same numerics).
-    (r"(?<!\w)(DraftQuantConfig|QuantConfig)\((?![^)]*(?<!\w)backend\s*=)", r'\1(backend="fake", '),
-    (r"(?<!\w)PruneConfig\((?![^)]*(?<!\w)semi_structured\s*=)", "PruneConfig(semi_structured=False, "),
+    (r"(?<!\w)(DraftQuantConfig|QuantConfig)\((?![^)]*(?<!\w)backend\s*=)", r'\1(backend="reference", '),
+    (r"(?<!\w)PruneConfig\((?![^)]*(?<!\w)semi_structured\s*=)", "MaskedPruneConfig(semi_structured=False, "),
+    (r"(?<!\w)DraftPruneConfig\((?![^)]*(?<!\w)semi_structured\s*=)", "MaskedDraftPruneConfig(semi_structured=False, "),
 ]
 
 
@@ -129,6 +133,7 @@ def run_page(page: Path, workdir: Path, keep_going: bool = False) -> list[tuple[
     module = types.ModuleType(f"__docs_{page.stem}__")
     sys.modules[module.__name__] = module
     namespace = module.__dict__
+    namespace.update(MaskedPruneConfig=MaskedPruneConfig, MaskedDraftPruneConfig=MaskedDraftPruneConfig)
     extra = page_substitutions(page)
     failures = []
     for block in blocks(page):

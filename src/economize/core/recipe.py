@@ -34,6 +34,7 @@ from ..arch import ArchAdapter
 from ..errors import CheckpointFormatError, IncompatibleTechniquesError, SimulatedPathWarning
 from ..modules.dtype import reusing_copies
 from ..modules.sharding import model_tensor_parallel_group, replicate_from_first_rank, shard_state_like
+from .calibration import calibration_pass
 from .config import TechniqueConfig
 from .technique import AttachContext, Capability, Technique, attach_rank, technique_for
 
@@ -151,7 +152,8 @@ def attach_techniques(
 
 
 def _attach(technique: Technique, model: torch.nn.Module, adapter: ArchAdapter, context: AttachContext) -> None:
-    technique.attach(model, adapter, context)
+    with calibration_pass():
+        technique.attach(model, adapter, context)
     simulation = technique.simulation()
     if simulation is not None:
         warnings.warn(

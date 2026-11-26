@@ -13,6 +13,7 @@ from economize.runtime import phase
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.kv_quant import FP8KVConfig, KIVIConfig, fake_quantize, fp8_round_trip, kivi_bytes
 from helpers import VOCAB, make_tiny_model, reference_greedy
+from references import MaskedPruneConfig
 
 PREFIX, TOTAL = 12, 40
 
@@ -320,11 +321,10 @@ def test_kivi_with_jump_quantizes_committed_entries_only() -> None:
 
 def test_kv_quant_with_prune_and_lowrank(calib) -> None:
     from economize.techniques.lowrank import LowRankConfig
-    from economize.techniques.prune import PruneConfig
 
     prompt = _prompts()[0]
     for weights in (
-        PruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
+        MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
         LowRankConfig(method="svd", compression=0.3),
     ):
         compressed = economize.apply(make_tiny_model(), weights, calibration=calib)

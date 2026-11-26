@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar, cast
 
-from ....core.metadata import Simulation
 from ...exporters import UnsupportedBackendError
 from ...vllm.serving.base import Configured, VllmTechnique
 from ...vllm.serving.weights import DepthPruneVllm, LittleBitVllm, PruneVllm, QuantVllm
@@ -44,11 +43,6 @@ class DelegatedSglang(SglangTechnique):
     def level(self, technique: Configured) -> Support:
         return self._inner().level(technique)
 
-    def simulation_of(self, technique: Configured) -> Simulation | None:
-        if self.simulation is not self.vllm.simulation:  # the subclass declared its own
-            return self.simulation
-        return self._inner().simulation_of(technique)
-
     def check(self, technique: Technique, builder: SglangPlanBuilder) -> None:
         super().check(technique, builder)
         try:
@@ -70,8 +64,7 @@ class QuantSglang(DelegatedSglang):
     role = Role.WEIGHTS
     support = Support.NATIVE
     reason = ("backends auto (the default), compressed-tensors, marlin, machete, cutlass and torchao are written in "
-              "the compressed-tensors format and run on SGLang's wNa16 Marlin / fp8 kernels; the explicit "
-              "backend='fake' reference is served dense")
+              "the compressed-tensors format and run on SGLang's wNa16 Marlin / fp8 kernels")
     vllm = QuantVllm
     #: Formats whose compressed-tensors checkpoint SGLang (0.5.21) cannot load, with the reason. A format SGLang
     #: learns to serve is removed here (or by a subclass).
@@ -126,7 +119,7 @@ class LittleBitSglang(DelegatedSglang):
 
 @register_sglang_technique
 class PruneSglang(DelegatedSglang):
-    """``prune``: refused, except the explicit masked-dense reference ``semi_structured=False`` (served dense).
+    """``prune``: refused.
 
     SGLang 0.5.21 refuses the 2:4 compressed-tensors scheme (``CompressedTensorsW4A16Sparse24 is not supported
     now``) and has no other sparse checkpoint format.
@@ -136,15 +129,8 @@ class PruneSglang(DelegatedSglang):
     role = Role.WEIGHTS
     support = Support.UNSUPPORTED
     reason = ("SGLang has no sparse checkpoint format and no 2:4 GEMM (it refuses the compressed-tensors 2:4 "
-              "scheme), so the pruned model would run at dense cost; pass prune(semi_structured=False) to serve the "
-              "masked dense reference (simulated: same outputs, no memory or speed saving)")
+              "scheme), so the pruned model would run at dense cost; run prune with the transformers backend")
     vllm = PruneVllm
-
-    def reason_of(self, technique: Configured) -> str:
-        """The refusal, or what the reference serves (the level follows :class:`PruneVllm`)."""
-        if self.level(technique) is Support.DENSIFIED:
-            return PruneVllm.reference_reason
-        return self.reason
 
 
 @register_sglang_technique

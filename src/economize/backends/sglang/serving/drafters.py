@@ -10,13 +10,11 @@ verified tokens) and writes the drafter under ``drafter/``. The draft checkpoint
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, cast
 
 from ....errors import ConfigError
 from ...exporters import UnsupportedBackendError
-from ...vllm.serving.base import Configured
 from ...vllm.serving.drafters import (
-    DRAFT_QUANT_FAKE,
     DRAFT_QUANT_REASON,
     DRAFTER_DIR,
     MTP_COUNT_KEYS,
@@ -37,7 +35,6 @@ if TYPE_CHECKING:
     from ....techniques.gemma4_assistant.technique import Gemma4AssistantTechnique
     from ....techniques.lookup.config import LookupConfig
     from ....techniques.placed_draft.config import PlacedDraftModelConfig
-    from ....techniques.quant.config import DraftQuantConfig
     from ....techniques.vendor_mtp.config import VendorMTPConfig
     from ....techniques.vendor_mtp.technique import VendorMTPTechnique
 
@@ -295,35 +292,9 @@ class DFlashSglang(_Drafter):
 
 @register_sglang_technique
 class DraftQuantSglang(SglangTechnique):
-    """``draft_quant``: the drafter's weights are rounded in place, so the drafter export writes them as they are."""
+    """``draft_quant``: refused (SGLang has no quantized checkpoint format for the hidden-state drafters)."""
 
     technique = "draft_quant"
     role = Role.DRAFT_OPTION
     support = Support.UNSUPPORTED
     reason = DRAFT_QUANT_REASON.format(engine="SGLang")
-    #: Quantization backend -> how SGLang serves the quantized drafter (see :class:`DraftQuantVllm`).
-    levels: ClassVar[dict[str, Support]] = {"fake": Support.DENSIFIED}
-
-    def level(self, technique: Configured) -> Support:
-        return self.levels.get(cast("DraftQuantConfig", technique.config).backend, Support.UNSUPPORTED)
-
-    def reason_of(self, technique: Configured) -> str:
-        """What SGLang serves for the configured backend, or why it refuses it.
-
-        Parameters
-        ----------
-        technique : Configured
-            The technique, or any object with its ``config``.
-
-        Returns
-        -------
-        str
-            The reason shown by :func:`economize.backend_support`.
-        """
-        if self.level(technique) is Support.DENSIFIED:
-            return DRAFT_QUANT_FAKE
-        return self.reason
-
-    def contribute(self, technique: Technique, builder: SglangPlanBuilder) -> None:
-        builder.note(self.technique, "the drafter runs the rounded weights in the dense dtype: same drafts, no "
-                                     "memory or speed saving")

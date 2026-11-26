@@ -16,7 +16,7 @@ while dispatching, so it cannot be captured in a CUDA graph; nothing here leaves
 
 The stored weight is a :class:`CutlassInt8Weight`, the :class:`~.marlin.MarlinWeight` tensor subclass with this
 layout, so ``F.linear`` dispatch, ``.to(dtype)``, CUDA graph capture and readback behave as for Marlin.
-``tests/techniques/test_quant_cutlass.py`` checks the product against the ``"fake"`` backend.
+``tests/techniques/test_quant_cutlass.py`` checks the product against the test suite's dequantized reference.
 """
 
 from __future__ import annotations

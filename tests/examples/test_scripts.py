@@ -29,7 +29,7 @@ RUNS: list[tuple[str, list[str]]] = [
     ("generate.py", ["--drafter", "runs/eagle3/final", "--max-new-tokens", "8"]),
     ("benchmark.py", ["--drafter", "runs/eagle3/final", "--drafter", "runs/early_exit/final", "--drafter", "lookup",
                       "--limit", "2", "--max-new-tokens", "8", "--repeats", "1"]),
-    ("compress.py", ["--method", "wanda-2:4", "--method", "rtn-int4", "--calibration", "4x64", "--eval", "2x64"]),
+    ("compress.py", ["--method", "shortgpt-4", "--method", "svd_llm-20", "--calibration", "4x64", "--eval", "2x64"]),
     ("combine.py", ["--calibration", "4x64", *TINY_TRAIN, "--max-new-tokens", "8"]),
     ("custom_objective.py", TINY_TRAIN),
     ("serve_vllm.py", ["--drafter", "runs/eagle3/final", "--export", "vllm-drafter", "--export-only"]),

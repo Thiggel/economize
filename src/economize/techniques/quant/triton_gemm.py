@@ -19,7 +19,7 @@ needs only Triton (shipped with PyTorch on Linux), no vLLM.
 The stored weight is a :class:`TritonWeight`, the :class:`~.marlin.MarlinWeight` tensor subclass with this layout,
 so ``F.linear`` dispatch, ``.to(dtype)`` and CUDA graph capture behave as for Marlin. What the kernel accepts per
 format is a :class:`KernelConstraints` in :data:`TRITON_FORMATS`. ``tests/techniques/test_quant_triton.py`` checks
-the product against the ``"fake"`` backend.
+the product against the test suite's dequantized reference.
 """
 
 from __future__ import annotations

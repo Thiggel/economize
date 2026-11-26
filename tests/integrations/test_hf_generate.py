@@ -473,7 +473,7 @@ def test_scores_are_refused_where_the_recomputing_forward_would_not_describe_the
     assert generate(evicting, prompt, max_new_tokens=6).shape == (1, PROMPT_LEN + 6)
     assert generate(jump_model(), prompt, max_new_tokens=6, decoding=lossy).shape == (1, PROMPT_LEN + 6)
     # lossless drafting over quantized weights: the forward is the model that chose the tokens
-    quantized = economize.apply(make_tiny_model(), QuantConfig(backend="fake", group_size=None), JumpConfig(
+    quantized = economize.apply(make_tiny_model(), QuantConfig(backend="reference", group_size=None), JumpConfig(
         target_layer=2, source_layer=4), decoding=DecodeConfig(cycle_length=4))
     out = generate(quantized, prompt, output_logits=True, **scored)
     assert torch.equal(torch.stack(out.scores).argmax(-1).T, out.sequences[:, PROMPT_LEN:])

@@ -20,6 +20,7 @@ from economize.arch import adapter_for
 from economize.techniques.prune import PruneConfig, prune_model
 from economize.techniques.prune.semi_structured import semi_structured_available
 from economize.techniques.quant import QuantConfig, quantize_model
+from references import MaskedPruneConfig
 
 pytestmark = [
     pytest.mark.gpu,
@@ -85,7 +86,7 @@ def test_default_quant_uses_a_real_kernel_and_saves_memory() -> None:
     model = _qwen2(hidden=1024, intermediate=2816, layers=2, heads=16, kv_heads=2)
     ids = torch.randint(0, 4096, (2, 64), device="cuda", generator=torch.Generator("cuda").manual_seed(0))
     reference = copy.deepcopy(model)
-    quantize_model(adapter_for(reference), QuantConfig(format="int4", group_size=128, backend="fake"))
+    quantize_model(adapter_for(reference), QuantConfig(format="int4", group_size=128, backend="reference"))
     dense_bytes = _linear_bytes(model)
 
     before = _allocated()
@@ -107,7 +108,7 @@ def test_default_prune_uses_the_sparse_kernel_and_is_faster() -> None:
     model = _qwen2(hidden=4096, intermediate=11008, layers=1, heads=32, kv_heads=8, vocab=1024)
     ids = torch.randint(0, 1024, (1, 128), device="cuda", generator=torch.Generator("cuda").manual_seed(0))
     reference = copy.deepcopy(model)
-    prune_model(adapter_for(reference), PruneConfig(method="magnitude", semi_structured=False))
+    prune_model(adapter_for(reference), MaskedPruneConfig(method="magnitude", semi_structured=False))
     dense_bytes = _linear_bytes(model)
 
     before = _allocated()

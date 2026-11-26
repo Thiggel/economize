@@ -157,7 +157,7 @@ def test_model_matches_fake_quantization_and_auto_skips_torchao(
         return model
 
     tokens = held_out.cuda()
-    fake = quantized("fake")
+    fake = quantized("reference")
     noise = _relative_error(fake(tokens).logits, fake.float()(tokens).logits)
     reference = fake.float()(tokens).logits
     with caplog.at_level(logging.WARNING):

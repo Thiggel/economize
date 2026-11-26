@@ -29,6 +29,7 @@ from economize.techniques.sparsity import (
     teal_modules,
 )
 from helpers import VOCAB, make_family_model, make_tiny_model, reference_greedy
+from references import MaskedPruneConfig
 
 requires_activations_contract = pytest.mark.skipif(
     not hasattr(Capability, "ACTIVATIONS"),
@@ -275,16 +276,16 @@ def test_loading_state_after_attach_reinstalls_hooks(tiny2, adapter_of, calib, h
 def test_weight_and_activation_stack_end_to_end(tiny2, adapter_of, calib, held_out, nll) -> None:
     """prune -> low rank -> int4 GPTQ -> TEAL in recipe order, each calibrated on the already transformed model."""
     from economize.techniques.lowrank import LowRankConfig, lowrank_model
-    from economize.techniques.prune import PruneConfig, prune_model
+    from economize.techniques.prune import prune_model
     from economize.techniques.quant import QuantConfig, quantize_model
 
     adapter = adapter_of(tiny2)
     batches = token_batches(calib)
     dense = nll(tiny2, held_out)
-    prune_model(adapter, PruneConfig(method="wanda", sparsity=0.3, semi_structured=False), batches)
+    prune_model(adapter, MaskedPruneConfig(method="wanda", sparsity=0.3), batches)
     lowrank_model(adapter, LowRankConfig(compression=0.1, targets=("mlp.*",)), batches)
     # the rank-38 up factors have no group of 32 inputs, so they stay in full precision (named here, never skipped)
-    quant = QuantConfig(format="int4", method="gptq", group_size=32, backend="fake", exclude=("*.up",))
+    quant = QuantConfig(format="int4", method="gptq", group_size=32, backend="reference", exclude=("*.up",))
     quantize_model(adapter, quant, batches)
     config = TealConfig(sparsity=0.25, allocation="uniform", prefill="all", backend="dense")
     installed, _ = install_teal(adapter, calibrate_teal(adapter, config, batches).thresholds, config)

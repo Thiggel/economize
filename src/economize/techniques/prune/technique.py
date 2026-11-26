@@ -32,7 +32,7 @@ _KERNEL = KernelChoice("semi_structured_kernel", SEMI_STRUCTURED_KERNELS)
 
 @register_technique
 class PruneTechnique(CalibratedWeightTransform):
-    """Wanda / SparseGPT / magnitude pruning, unstructured or N:M (see :class:`PruneConfig`)."""
+    """Wanda / SparseGPT / magnitude 2:4 pruning stored as semi-structured sparse tensors (see :class:`PruneConfig`)."""
 
     name: ClassVar[str] = PruneConfig.technique
     config_class: ClassVar[type[PruneConfig]] = PruneConfig
@@ -58,22 +58,22 @@ class PruneTechnique(CalibratedWeightTransform):
             and other.order > cls.order
         ):
             return (
-                f"prune(sparsity='2:4') stores semi-structured sparse tensors that {other.name!r} cannot transform; "
-                "pass semi_structured=False (the masked dense reference, simulated) when combining pruning with "
-                "low rank or quantization"
+                f"prune(sparsity='2:4') stores semi-structured sparse tensors that {other.name!r} cannot transform, "
+                "and no kernel here runs 2:4-sparse low-rank factors or quantized codes; prune or apply "
+                f"{other.name!r}, not both"
             )
         return super().conflict(config, other, other_config)
 
     @classmethod
     def unsupported_for(cls, config: TechniqueConfig | None = None) -> str | None:
-        """Why no sparse storage holds the configured pattern (see :func:`.storage_reason`): only 2:4 runs on
-        sparse tensor cores, so unstructured and other N:M patterns need the explicit ``semi_structured=False``."""
+        """Why no sparse storage holds the configured pattern here (see :func:`.storage_reason`; the config already
+        refuses patterns other than 2:4)."""
         return storage_reason(config if isinstance(config, PruneConfig) else PruneConfig())
 
     @classmethod
     def simulation_for(cls, config: TechniqueConfig | None = None) -> Simulation | None:
-        """``semi_structured=False`` keeps masked dense weights (the simulated reference); 2:4 stored
-        semi-structured runs the :data:`~.semi_kernels.SEMI_STRUCTURED_KERNELS` entry the configuration names."""
+        """2:4 weights run the :data:`~.semi_kernels.SEMI_STRUCTURED_KERNELS` entry the configuration names (no
+        registered kernel simulates). Only the test suite's masked-dense numerical reference keeps dense weights."""
         config = config if isinstance(config, PruneConfig) else PruneConfig()
         if not config.sparse_storage:
             return _MASKED_DENSE
@@ -82,8 +82,8 @@ class PruneTechnique(CalibratedWeightTransform):
 
     @classmethod
     def weight_storage_for(cls, config: TechniqueConfig | None = None) -> WeightStorage | None:
-        """Masked dense weights with ``semi_structured=False`` (or a pattern without sparse storage), else the
-        storage of the :data:`~.semi_kernels.SEMI_STRUCTURED_KERNELS` entry the configuration names."""
+        """The storage of the :data:`~.semi_kernels.SEMI_STRUCTURED_KERNELS` entry the configuration names (dense
+        only for the test suite's masked-dense numerical reference)."""
         config = config if isinstance(config, PruneConfig) else PruneConfig()
         if not config.sparse_storage:
             return WeightStorage.DENSE

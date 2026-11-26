@@ -86,7 +86,7 @@ def test_levels_follow_the_configuration() -> None:
     assert quant.level(_quant(symmetric=False)) is Support.UNSUPPORTED  # W4A16_AWQ has no zero points
     assert quant.level(_quant(group_size=32)) is Support.UNSUPPORTED
     assert quant.level(_quant("int8")) is Support.UNSUPPORTED
-    assert quant.level(_quant(backend="fake")) is Support.DENSIFIED
+    assert quant.level(_quant(backend="reference")) is Support.UNSUPPORTED  # dequantized weights hold no codes
     w8a8 = QuantConfig(format="fp8", backend="torchao", fp8_activations=True, group_size=None)
     assert quant.level(w8a8) is Support.UNSUPPORTED
     medusa = TRTLLM.adapter_for("medusa")
@@ -233,28 +233,23 @@ def test_codes_without_a_w4a16_form_are_refused(tmp_path: Path, config: QuantCon
         to_trtllm(economize.apply(make_tiny_model(), config), tmp_path, dtype="float32")
 
 
-@pytest.mark.parametrize(("config", "reason"), [(_quant(backend="fake"), "dense equivalent")])
-def test_the_fake_reference_is_written_dense(tmp_path: Path, config: QuantConfig, reason: str) -> None:
-    model = economize.apply(make_tiny_model(), config)
-    with pytest.warns(SimulatedPathWarning, match="quant"):
-        export = to_trtllm(model, tmp_path, dtype="float32")
-    assert export.supports == {"quant": "densified"} and export.simulated
-    assert reason in export.simulations["quant"]
-    tensors = _load(export.path)
-    assert tensors["transformer.layers.0.attention.qkv.weight"].dtype == np.float32
-    assert _config(tmp_path)["quantization"] == {"quant_algo": None, "kv_cache_quant_algo": None}
+def test_dequantized_weights_are_refused(tmp_path: Path) -> None:
+    """Writing the dequantized reference would build a dense engine: the export refuses it before writing."""
+    model = economize.apply(make_tiny_model(), _quant(backend="reference"))
+    with pytest.raises(UnsupportedBackendError, match="hold no codes"):
+        to_trtllm(model, tmp_path / "out", dtype="float32")
+    assert not (tmp_path / "out").exists()
 
 
-def test_a_fused_map_holds_codes_only_when_all_its_parts_do(tmp_path: Path) -> None:
+def test_a_fused_map_is_refused_unless_all_its_parts_hold_codes(tmp_path: Path) -> None:
+    """A fused map (qkv, gate/up) with a part left in float would be written dense: refused, nothing densified."""
     model = economize.apply(make_tiny_model(), _quant(exclude=("*k_proj",)))
-    with pytest.warns(SimulatedPathWarning, match="fused"):
-        export = to_trtllm(model, tmp_path, dtype="float32")
-    assert export.supports == {"quant": "densified"}
-    tensors = _load(export.path)
-    assert tensors["transformer.layers.0.attention.qkv.weight"].dtype == np.float32
-    assert tensors["transformer.layers.0.mlp.fc.weight"].dtype == np.int8
-    excluded = _config(tmp_path)["quantization"]
-    assert isinstance(excluded, dict) and "transformer.layers.0.attention.qkv" in excluded["exclude_modules"]
+    with pytest.raises(UnsupportedBackendError, match="do not fit TensorRT-LLM's fused maps"):
+        to_trtllm(model, tmp_path / "out", dtype="float32")
+    assert not (tmp_path / "out").exists()
+    export = to_trtllm(economize.apply(make_tiny_model(), _quant(exclude=("*self_attn*",))), tmp_path / "mlp",
+                       dtype="float32")
+    assert export.supports == {"quant": "native"} and not export.simulated
 
 
 def test_fused_mismatches_names_the_maps_to_densify() -> None:

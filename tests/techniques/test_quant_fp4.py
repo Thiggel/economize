@@ -13,7 +13,7 @@ import pytest
 import torch
 
 import economize
-from economize import Saving, SupportStatus
+from economize import SupportStatus
 from economize.backends import UnsupportedBackendError
 from economize.errors import ConfigError
 from economize.techniques.quant import (
@@ -228,15 +228,16 @@ def _config(fmt: str = "nvfp4", **kwargs: Any) -> SimpleNamespace:
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4"])
-def test_vllm_serves_fp4_on_marlin_and_declares_the_latency_simulated(fmt: str) -> None:
+def test_vllm_serves_fp4_natively(fmt: str) -> None:
+    """vLLM keeps the packed FP4 codes on every GPU: its FP4 GEMMs from sm100 on, Marlin W4A16 before (a real
+    kernel with real FP4 weight storage, so nothing is simulated)."""
     from economize.backends.vllm import serving
 
     adapter: Any = serving.base.adapter_for("quant")
     technique = _config(fmt)
     adapter.check(technique, serving.PlanBuilder(None, None))
     assert adapter.level(technique) is serving.Support.NATIVE
-    simulation = adapter.simulation_of(technique)
-    assert simulation is not None and simulation.savings == Saving.LATENCY and "sm100" in simulation.reason
+    assert adapter.simulation_of(technique) is None
     assert adapter.simulation_of(_config("int4", group_size=128)) is None
 
 
@@ -253,9 +254,9 @@ def test_sglang_refuses_fp4(fmt: str) -> None:
 @needs_ct
 def test_backend_support_reports_fp4_paths() -> None:
     support = economize.backend_support(QuantConfig(format="nvfp4", group_size=16, backend="compressed-tensors"))
-    assert support["transformers"].status is SupportStatus.SIMULATED
-    assert support["vllm"].status is SupportStatus.SIMULATED
-    assert support["vllm"].simulation is not None and support["vllm"].simulation.savings == Saving.LATENCY
+    assert support["transformers"].status is SupportStatus.UNSUPPORTED  # the backend is export-only
+    assert "export-only" in support["transformers"].detail
+    assert support["vllm"].status is SupportStatus.REAL and support["vllm"].simulation is None
     assert support["sglang"].status is SupportStatus.UNSUPPORTED
     int4 = economize.backend_support(QuantConfig(format="int4", group_size=128, backend="compressed-tensors"))
     assert int4["vllm"].status is SupportStatus.REAL

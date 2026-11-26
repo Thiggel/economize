@@ -2,13 +2,15 @@
 
 compressed-tensors is the checkpoint format of ``llm-compressor``; vLLM, SGLang and ``transformers`` load it. A model
 quantized by economize (RTN, GPTQ or AWQ codes, int2-8 or fp8, any group size) can be written in that format, so the
-same codes run on vLLM's kernels. economize needs the codes for that. The ``"compressed-tensors"`` backend keeps the
-dequantized weights (numerically the ``"fake"`` backend) and remembers each module's codes, scales and zero points; the
-kernel backends (``"marlin"``, ``"machete"``, ``"cutlass"``, ``"torchao"``) keep only their packed weight, from which
-the readers of :mod:`economize.techniques.quant.readback` recover the codes (scales rounded to the kernel's 16-bit
-compute dtype). The ``"fake"`` backend keeps neither, so a fake-quantized model cannot be exported. An installed
-economize finds the backend through its ``economize.quant_backends`` entry point; importing this module also registers
-it (for a source checkout without installed metadata)::
+same codes run on vLLM's kernels. economize needs the codes for that. The ``"compressed-tensors"`` backend is
+export-only: it keeps the dequantized weights and remembers each module's codes, scales and zero points, and the
+quantized model refuses to run a forward pass in PyTorch (dense weights would spend the unquantized model's memory and
+time) outside the calibration passes of techniques stacked on it in ``economize.apply``; serve the export with vLLM
+or SGLang, or quantize with a kernel backend to run in PyTorch. The kernel backends
+(``"marlin"``, ``"machete"``, ``"cutlass"``, ``"torchao"``) keep only their packed weight, from which the readers of
+:mod:`economize.techniques.quant.readback` recover the codes (scales rounded to the kernel's 16-bit compute dtype),
+so they export as well. An installed economize finds the backend through its ``economize.quant_backends`` entry
+point; importing this module also registers it (for a source checkout without installed metadata)::
 
     import economize
     import economize.integrations.compressed_tensors as ct
@@ -20,7 +22,7 @@ The export covers the base model's weights only (all WEIGHTS techniques: pruned 
 low-rank factors are in those weights). Drafters and other techniques are saved with
 :func:`economize.integrations.hub.save_pretrained`. Scales are stored in the model's dtype (``scale_dtype``), so a
 float32 model reloads bit for bit and a bfloat16 model up to the rounding of its scales. compressed-tensors no
-longer has a sparse storage format, so 2:4-pruned weights are exported dense.
+longer has a sparse storage format, so the runtime exports refuse 2:4-pruned weights.
 
 How each economize format is stored is registered in :data:`CT_SCHEMES` (the built-in integer formats as packed
 integers, ``fp8`` as float8, ``nvfp4`` / ``mxfp4`` as packed FP4 with their own scale dtypes). A new format registers
@@ -43,10 +45,12 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 import torch
 from torch import Tensor, nn
 
-from ..core.metadata import Saving, Simulation, WeightStorage
+from ..core.calibration import in_calibration_pass
+from ..core.metadata import WeightStorage
 from ..errors import ConfigError
 from ..registry import Registry
 from ..techniques.quant import activations
+from ..techniques.quant._reference import dequantized_forward_allowed
 from ..techniques.quant.backends import QUANT_BACKENDS, QuantBackend
 from ..techniques.quant.grid import QuantizedWeight
 from ..techniques.quant.readback import read_quantized_weight
@@ -193,15 +197,20 @@ CT_SCHEMES.register(
 )
 
 
+#: Attribute holding the handle of the forward guard :class:`CompressedTensorsBackend` installs.
+_GUARD_ATTR = "_economize_export_only_guard"
+_EXPORT_ONLY = ("the compressed-tensors backend is export-only: it keeps dequantized weights (the dense model's memory "
+                "and time) next to the codes it exports")
+
+
 @QUANT_BACKENDS.register("compressed-tensors")
 class CompressedTensorsBackend(QuantBackend):
-    """Dequantized weights (as ``"fake"``) plus the codes, so that :func:`export_compressed_tensors` can write
-    them without re-quantizing. With ``activations`` it simulates the activation scheme as ``"fake"`` does and
-    exports it as the checkpoint's ``input_activations``."""
+    """Export-only: dequantized weights plus the codes, so that :func:`export_compressed_tensors` (and the vLLM and
+    SGLang backends) write them without re-quantizing. A quantized module refuses to run a forward pass in PyTorch;
+    the Hugging Face backend reports the configuration as unsupported. With ``activations`` the module is marked with
+    the scheme, which the export declares as the checkpoint's ``input_activations``."""
 
     options = frozenset({"activations"})
-    simulation = Simulation(Saving.WEIGHT_MEMORY | Saving.LATENCY,
-                            "keeps the dequantized weights (the codes are for export_compressed_tensors)")
     storage = WeightStorage.DENSE
 
     def check_config(self, config: QuantSpec) -> None:
@@ -216,10 +225,33 @@ class CompressedTensorsBackend(QuantBackend):
             raise ConfigError(f"compressed-tensors exports format {config.format!r} with activations {accepted}, "
                               f"got activations={config.activations!r}")
 
+    def unavailable(self, config: QuantSpec) -> str | None:
+        return (f"{_EXPORT_ONLY}; serve the export with vLLM or SGLang, or quantize with a kernel backend ('auto', "
+                "'marlin', 'machete', 'cutlass', 'torchao') to run in PyTorch")
+
     def apply(self, module: nn.Linear, qweight: QuantizedWeight, config: QuantSpec) -> None:
         setattr(module, QUANTIZED_WEIGHT_ATTR, qweight)
         if config.activations is not None:
-            activations.install(module, config.activations)
+            activations.mark(module, config.activations)
+        if getattr(module, _GUARD_ATTR, None) is None:
+            setattr(module, _GUARD_ATTR, module.register_forward_pre_hook(_refuse_forward))
+
+    def release(self, module: nn.Linear) -> None:
+        super().release(module)
+        handle = getattr(module, _GUARD_ATTR, None)
+        if handle is not None:
+            handle.remove()
+            delattr(module, _GUARD_ATTR)
+        if hasattr(module, QUANTIZED_WEIGHT_ATTR):
+            delattr(module, QUANTIZED_WEIGHT_ATTR)
+
+
+def _refuse_forward(_module: nn.Module, _args: tuple[object, ...]) -> None:
+    if not (in_calibration_pass() or dequantized_forward_allowed()):
+        raise ConfigError(f"{_EXPORT_ONLY}, so the quantized model does not run in PyTorch (only the calibration "
+                          "passes of economize.apply do): export it (export_compressed_tensors, or economize's "
+                          "vLLM / SGLang backends) or quantize with a "
+                          "kernel backend ('auto', 'marlin', 'machete', 'cutlass', 'torchao')")
 
 
 def quantized_modules(model: object) -> dict[str, QuantizedWeight]:
@@ -253,7 +285,7 @@ def export_compressed_tensors(
             safetensors weights and the generation config, as ``save_pretrained`` writes them.
         scale_dtype: dtype of the stored scales (default: the dtype of each quantized weight).
         state_dict: The base state dict to write (default: ``base.state_dict()``); the quantized modules'
-            ``weight`` entries in it are replaced by their codes. The vLLM backend passes its densified state.
+            ``weight`` entries in it are replaced by their codes. The vLLM backend passes its rewritten state.
         save_kwargs: Passed to ``PreTrainedModel.save_pretrained`` (``max_shard_size``, ...).
 
     Returns:

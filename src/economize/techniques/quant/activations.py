@@ -14,8 +14,8 @@ scheme      what the input of a quantized linear map becomes
 ``fp8``     ``fp8_e4m3(x / s) * s`` with ``s = max|x_token| / 448`` per token (FP8 W8A8 with fp8 weights)
 ==========  =========================================================================================
 
-The ``"fake"`` and ``"compressed-tensors"`` backends simulate the scheme with a forward pre-hook (:func:`install`);
-the torchao backend runs it inside its int8 tensor. Either way the module is marked with :data:`ACTIVATIONS_ATTR`,
+The torchao and CUTLASS backends run the scheme inside their kernels and the export-only ``"compressed-tensors"``
+backend records it for the checkpoint; the module is marked with :data:`ACTIVATIONS_ATTR`,
 which the compressed-tensors export reads to declare ``input_activations``. A new scheme is one registration::
 
     ACTIVATION_SCHEMES.register("int6", DynamicIntPerToken("int6", bits=6))
@@ -134,7 +134,8 @@ def mark(module: nn.Module, name: str) -> None:
 
 
 def install(module: nn.Module, name: str) -> None:
-    """Simulate scheme ``name`` on ``module``'s inputs with a forward pre-hook (idempotent) and :func:`mark` it.
+    """Apply scheme ``name`` to ``module``'s inputs with a forward pre-hook (idempotent) and :func:`mark` it (the
+    test suite's dequantized reference; no registered backend installs it).
 
     Args:
         module: A quantized linear map whose kernel takes float inputs.

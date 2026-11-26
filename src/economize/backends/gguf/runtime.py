@@ -4,8 +4,7 @@ llama.cpp runs a GGUF file with its own kernels. What it realizes of economize's
 
 * weights: ``quant`` codes that have a GGUF block type are stored in it (``int4`` as ``Q4_0`` / ``Q4_1``, ``int8``
   as ``Q8_0``); a depth-pruned model is a plain model; pruning, low rank and LittleBit are refused (llama.cpp
-  graphs have one dense weight per linear map and no sparse kernel), except the explicit masked-dense pruning
-  reference ``prune(semi_structured=False)``, written dense;
+  graphs have one dense weight per linear map and no sparse kernel);
 * drafting: a separate draft model (``draft_model``, ``placed_draft_model``) becomes ``llama-server --model-draft``,
   and prompt lookup (``lookup``) llama-cpp-python's ``LlamaPromptLookupDecoding``;
 * everything else is refused with the reason (llama.cpp has no hook for hidden-state drafters, dynamic depth,
@@ -63,9 +62,9 @@ class GgufQuant(QuantExport):
     """``quant``: ``int4`` and ``int8`` codes are stored as GGUF ``Q4_0`` / ``Q4_1`` / ``Q8_0`` blocks.
 
     The codes are repacked bit for bit; the block scales are float16 (GGUF's), so the stored weights differ from
-    economize's by the float16 rounding of the scales. Weights whose groups are not multiples of 32 input columns,
-    ``act_order`` weights are written dequantized (the export then reports ``DENSIFIED``). Other formats, asymmetric
-    int8 and group sizes that are not multiples of 32 are refused; ``backend="fake"`` is written dequantized.
+    economize's by the float16 rounding of the scales. Other formats, asymmetric int8 and group sizes that are not
+    multiples of 32 are refused; a weight no block type holds (``act_order`` groups, an input width that is not a
+    multiple of 32) makes the export raise before anything is written.
     """
 
     reason = ("int4 / int8 codes of the auto, compressed-tensors, marlin, machete and torchao backends are stored as "

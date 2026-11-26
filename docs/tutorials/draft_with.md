@@ -175,8 +175,8 @@ print(economize.compatible(QuantConfig(), DraftWith(DepthPruneConfig())))    # T
 
 Draft steps appear in `result.cost` as events of kind `"draft"`. A held weight or hook technique runs every layer, so
 its events count the full depth, and the saving lies in the cheaper kernels of each layer. A held `depth_prune`
-counts only the layers it runs. A held technique that runs a simulated path, such as `TealConfig(backend="dense")`,
-`QuantConfig(backend="fake")` or the masked cache of `kv_evict`, saves no latency on the draft path. `DraftWith` then
+counts only the layers it runs. A held technique that runs a simulated path, such as `TealConfig(backend="dense")` or
+the masked cache of `kv_evict`, saves no latency on the draft path. `DraftWith` then
 reports the simulation in `model.simulations()` and warns with `SimulatedPathWarning` when it attaches:
 
 ```python

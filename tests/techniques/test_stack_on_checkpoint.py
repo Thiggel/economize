@@ -20,10 +20,11 @@ from economize.core.serialization import Checkpoint, read_checkpoint
 from economize.errors import ConfigError
 from economize.techniques.lowrank import LowRankConfig
 from economize.techniques.mlp_sparsity import CatsConfig
-from economize.techniques.prune import DepthPruneConfig, PruneConfig
+from economize.techniques.prune import DepthPruneConfig
 from economize.techniques.quant import QuantConfig
 from economize.techniques.width_prune import WidthPruneConfig
 from helpers import VOCAB, make_tiny_model, perturb, reference_greedy
+from references import MaskedPruneConfig
 
 PROMPT = torch.randint(0, VOCAB, (1, 8), generator=torch.Generator().manual_seed(3))
 
@@ -48,8 +49,8 @@ def _assert_same_state(model, saved, name: str = "jump") -> None:
         torch.testing.assert_close(state[key].float(), value.float(), msg=key)
 
 
-@pytest.mark.parametrize("weights", [QuantConfig(format="int8", symmetric=True, group_size=None, backend="fake"),
-                                     PruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
+@pytest.mark.parametrize("weights", [QuantConfig(format="int8", symmetric=True, group_size=None, backend="reference"),
+                                     MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
                                      LowRankConfig(method="svd", compression=0.6)],
                          ids=["int8", "2:4", "lowrank"])
 def test_a_trained_full_copy_drafter_stacks_with_a_weight_transform(weights, tmp_path: Path, calib) -> None:

@@ -460,9 +460,7 @@ economize.apply(fresh(), TealConfig(sparsity=0.4), calibration=calibration)     
 ```
 
 The default quantization backend (`backend="auto"`) picks the fastest installed real kernel for the format and
-device, and raises an error naming the packages to install when none fits. `backend="fake"` keeps the dequantized
-weights in the model's dtype, which reproduces the numerics of the integer kernels without their memory or speed
-gain. The kernels can also be named directly, and 2:4 sparse weights can use the semi-structured kernels of PyTorch
+device, and raises an error naming the packages to install when none fits. The kernels can also be named directly, and 2:4 sparse weights can use the semi-structured kernels of PyTorch
 (*not run in the tests*):
 
 <!-- not run: needs CUDA kernels -->

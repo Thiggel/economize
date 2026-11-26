@@ -8,7 +8,7 @@ Install with ``pip install economize[gguf]`` (and ``economize[llama-cpp]`` for :
     print(" ".join(export.command))      # llama-server -m model.gguf [--model-draft draft.gguf ...]
 
 The runtime follows the design of the serving backends: :data:`GGUF` holds one adapter per technique (registry
-``economize.gguf_techniques``) with a support level (``native``, ``densified`` or ``unsupported`` with the reason),
+``economize.gguf_techniques``) with a support level (``native`` or ``unsupported`` with the reason),
 and :func:`economize.backend_support` reads it under the name ``"gguf"``. The architectures the writer converts are
 registered in :data:`GGUF_ARCHS`. Importing this package imports neither ``gguf`` nor ``llama_cpp``.
 """

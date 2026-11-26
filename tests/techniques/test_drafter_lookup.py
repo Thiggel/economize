@@ -11,6 +11,7 @@ from economize.decoding import CostLog, DraftRequest, FixedLength, GreedyVerifie
 from economize.decoding.selectors import GreedySelector
 from economize.techniques.lookup import LookupConfig, LookupDrafter, match_ngrams, one_hot_probs
 from helpers import VOCAB, make_tiny_model, reference_greedy
+from references import MaskedPruneConfig
 
 
 def _brute_force(row: list[int], end: int, max_ngram: int, min_ngram: int, match: str = "earliest") -> tuple[int, int]:
@@ -206,9 +207,9 @@ def test_save_and_load_round_trip(tmp_path) -> None:
 
 def test_lookup_on_a_pruned_model_equals_its_greedy(calib) -> None:
     base = _copying_model()
-    from economize.techniques.prune import PruneConfig
 
-    model = economize.apply(base, PruneConfig(method="wanda", sparsity="2:4", semi_structured=False), LookupConfig(),
+    masked = MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False)
+    model = economize.apply(base, masked, LookupConfig(),
                          decoding=DecodeConfig(cycle_length=4), calibration=calib)
     assert list(model.techniques) == ["prune", "lookup"]
     prompts = _prompts()

@@ -23,7 +23,7 @@ from economize.techniques.quant import QuantConfig
 from economize.techniques.rotate import RotateConfig
 from helpers import VOCAB, make_tiny_model
 
-RTN = QuantConfig(format="int4", method="rtn", group_size=32, backend="fake")
+RTN = QuantConfig(format="int4", method="rtn", group_size=32, backend="reference")
 
 
 def _apply(*configs: TechniqueConfig) -> economize.EfficientModel:

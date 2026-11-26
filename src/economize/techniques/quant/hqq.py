@@ -16,11 +16,11 @@ sparsity-promoting ``l_p`` loss (``p < 1``) of the quantization error, with the 
         stop when mean|w - w_r| over the whole tensor no longer decreases (z keeps its last update)
     codes = clamp(round(w * s + z), 0, 2^b - 1),  w ~= (codes - z) / s
 
-The zero points are real numbers, so the codes run only on kernels that store float zeros (torchao's tinygemm int4,
-or the fake backend); ``hqq_integer_zero=True`` rounds the final zero points (and re-rounds the codes) for the
-integer-zero kernels of vLLM (Marlin, Machete, compressed-tensors), a deviation from the reference. The reference
-computes in fp16 on CUDA and in fp32 on the CPU; this implementation always computes in fp32, so it matches the
-reference's CPU path exactly.
+The zero points are real numbers, so the codes run only on kernels that store float zeros (torchao's tinygemm
+int4); ``hqq_integer_zero=True`` rounds the final zero points (and re-rounds the codes) for the integer-zero
+kernels of vLLM (Marlin, Machete, compressed-tensors), a deviation from the reference. The reference computes in
+fp16 on CUDA and in fp32 on the CPU; this implementation always computes in fp32, so it matches the reference's CPU
+path exactly.
 
 With ``keep_zeros`` (by default when at least :data:`~.gptq.KEEP_ZEROS_FRACTION` of the weight is exactly zero, as
 after pruning), the final zero points are rounded as with ``hqq_integer_zero`` and every pruned entry gets the zero

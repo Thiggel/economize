@@ -10,7 +10,7 @@ model's tokens::
     from economize.techniques.prune import PruneConfig
     from economize.techniques.sparsity import TealConfig
 
-    model = economize.apply(hf_model, DraftWith(TealConfig(sparsity=0.5), PruneConfig(sparsity=0.5)),
+    model = economize.apply(hf_model, DraftWith(TealConfig(sparsity=0.5), PruneConfig()),
                             calibration=token_ids)
 """
 

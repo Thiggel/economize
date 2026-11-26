@@ -12,6 +12,7 @@ from torch import nn
 from economize.techniques.quant import DraftQuantConfig, QuantConfig, draft_modules, quantize_model
 from economize.techniques.quant.backends import QUANT_BACKENDS, QuantBackend
 from economize.techniques.quant.model import quantize_modules
+from references import MaskedPruneConfig
 
 
 class _RecordingBackend(QuantBackend):
@@ -84,24 +85,24 @@ def test_draft_modules_skip_a_base_weight_wrapped_in_a_new_parameter(tiny2) -> N
     base = tiny2.model.layers[0].self_attn.q_proj
     drafter = _Wrapper(base)
     assert drafter.alias.weight is not base.weight and drafter.alias.weight.data_ptr() == base.weight.data_ptr()
-    config = DraftQuantConfig(group_size=32, backend="fake")
+    config = DraftQuantConfig(group_size=32, backend="reference")
     assert set(draft_modules(drafter, config, tiny2.parameters())) == {"own"}
 
 
 def test_prune_model_reports_induced_sparsity(tiny2, adapter_of) -> None:
     """A second identical run zeroes nothing new: its induced sparsity is 0. Weights that were zero before do not
     count as eligible; the overall zero fraction of the pruned maps is reported separately."""
-    from economize.techniques.prune import PruneConfig, prune_model
+    from economize.techniques.prune import prune_model
 
     adapter = adapter_of(tiny2)
-    config = PruneConfig(method="magnitude", sparsity=0.5, semi_structured=False)
+    config = MaskedPruneConfig(method="magnitude", sparsity=0.5)
     first = prune_model(adapter, config)
     assert first["sparsity"] == pytest.approx(0.5) and first["zeros"] == pytest.approx(0.5)
     assert first["eligible"] == first["weights"]
     second = prune_model(adapter, config)
     assert second["sparsity"] == 0 and second["zeros"] == pytest.approx(0.5)
     assert second["eligible"] == pytest.approx(first["weights"] / 2, rel=0.01)
-    third = prune_model(adapter, PruneConfig(method="magnitude", sparsity=0.75, semi_structured=False))
+    third = prune_model(adapter, MaskedPruneConfig(method="magnitude", sparsity=0.75))
     newly = third["zeros"] - second["zeros"]
     assert third["sparsity"] == pytest.approx(newly * third["weights"] / third["eligible"])
     assert third["sparsity"] == pytest.approx(0.5, abs=0.01)  # half of the remaining half

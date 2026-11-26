@@ -3,11 +3,10 @@
 The export is a TensorRT-LLM checkpoint (``trtllm-build``'s input). What TensorRT-LLM realizes of economize's
 techniques:
 
-* weights: symmetric int4 codes in groups of 64 or 128 are stored as ``W4A16_AWQ``; other codes and the ``fake``
-  backend are written dequantized (TensorRT-LLM's int8 and per-channel weight-only checkpoints hold float weights
-  that ``trtllm-build`` quantizes itself); a depth-pruned model is a plain model; pruning, low rank and
-  LittleBit are refused (the checkpoint would hold their multiplied-out dense weights), except the explicit
-  masked-dense pruning reference ``prune(semi_structured=False)``, written dense;
+* weights: symmetric int4 codes in groups of 64 or 128 are stored as ``W4A16_AWQ``; other codes are refused
+  (TensorRT-LLM's int8 and per-channel weight-only checkpoints hold float weights that ``trtllm-build`` quantizes
+  itself); a depth-pruned model is a plain model; pruning, low rank and LittleBit are refused (the checkpoint
+  would hold their multiplied-out dense weights);
 * drafting: a separate draft model (``draft_model``, ``placed_draft_model``) is a second checkpoint in ``draft/``
   for TensorRT-LLM's draft-target speculation; Medusa heads (``head="own"``) go into the checkpoint as
   ``MedusaForCausalLM`` with the static tree as ``medusa_choices``; prompt lookup (``lookup``) is TensorRT-LLM's
@@ -35,7 +34,6 @@ from torch import nn
 from ...core.config import TechniqueConfig
 from ...registry import Registry
 from ..export_adapters import (
-    PRUNE_REFERENCE_HINT,
     PruneExport,
     QuantExport,
     StreamingWindowExport,
@@ -83,10 +81,10 @@ TRTLLM = ExportRuntime(
 class TrtQuant(QuantExport):
     """``quant``: symmetric int4 codes in groups of 64 or 128 are stored as ``W4A16_AWQ``.
 
-    The codes are repacked bit for bit and the scales stored in the checkpoint's float type. Other weights are
-    written dequantized (the export then reports ``DENSIFIED``); a fused attention map holds codes only when its
-    query, key and value maps all do. Other formats, asymmetric codes and other group sizes are refused;
-    ``backend="fake"`` is written dequantized.
+    The codes are repacked bit for bit and the scales stored in the checkpoint's float type. Other formats,
+    asymmetric codes and other group sizes are refused. A fused attention map holds codes only when its query, key
+    and value maps all do with matching layouts; a weight W4A16_AWQ cannot hold (``act_order`` groups, a fused map
+    whose parts differ) makes the export raise before anything is written.
     """
 
     reason = ("symmetric int4 codes of the auto, compressed-tensors, marlin, machete and torchao backends in groups "
@@ -112,12 +110,11 @@ class TrtQuant(QuantExport):
     def contribute(self, technique: nn.Module, builder: ExportBuilder) -> None:
         super().contribute(technique, builder)
         mismatched = fused_mismatches(builder.quantized)
-        for name in mismatched:
-            del builder.quantized[name]
         if mismatched:
             example = next(iter(mismatched.items()))
-            builder.densify(self.technique, f"{len(mismatched)} quantized maps are written dequantized to fit "
-                                            f"TensorRT-LLM's fused maps (e.g. {example[0]}: {example[1]})")
+            raise UnsupportedBackendError(
+                f"{len(mismatched)} quantized maps do not fit TensorRT-LLM's fused maps (e.g. {example[0]}: "
+                f"{example[1]}); quantize the query, key and value maps (and gate / up) with one layout")
 
 
 register_weight_adapters(TRTLLM, TrtQuant)
@@ -133,7 +130,7 @@ class TrtPrune(PruneExport):
 
     reason = ("the checkpoint holds dense weights and the export does not enable trtllm-build --weight_sparsity (its "
               "2:4 sparse GEMMs are not verified here), so the pruned model would run at dense cost; "
-              + PRUNE_REFERENCE_HINT)
+              "run prune with the transformers backend")
 
 
 @TRTLLM.register

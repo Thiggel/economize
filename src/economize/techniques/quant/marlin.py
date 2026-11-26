@@ -28,7 +28,7 @@ whose module runs in float32 (a drafter's predictor) is computed in bfloat16 and
 
 The packing helpers below reimplement vLLM's ``marlin_utils`` preprocessing (Apache-2.0) in torch, so that only
 the two custom ops are taken from vLLM. ``tests/techniques/test_quant_marlin.py`` checks every format against the
-``"fake"`` backend.
+test suite's dequantized reference.
 """
 
 from __future__ import annotations

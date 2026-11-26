@@ -134,7 +134,7 @@ class GPTQMethod(QuantMethod):
         if dynamic and not QUANT_BACKENDS.get(config.backend).supports_g_idx:
             raise ConfigError(
                 f"act_order with static_groups=False reorders the groups (g_idx), which backend "
-                f"{config.backend!r} cannot store: use static_groups=True or backend='fake'"
+                f"{config.backend!r} cannot store: use static_groups=True"
             )
 
     def quantize_layer(

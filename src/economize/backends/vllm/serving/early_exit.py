@@ -34,8 +34,8 @@ class EarlyExitVllm(JumpVllm):
         if cast("EarlyExitConfig", technique.config).adaptation == "lora" and _ct_quantized(builder):
             raise UnsupportedBackendError(
                 "an early-exit drafter with adaptation='lora' merges its updates into copies of layers 1..r, which "
-                "vLLM holds as compressed-tensors codes: use backend='fake', or adaptation='frozen' or 'full' (full "
-                "copies are served dense next to the quantized target)"
+                "vLLM holds as compressed-tensors codes: use adaptation='frozen' or 'full' (full copies are served "
+                "dense next to the quantized target)"
             )
 
 

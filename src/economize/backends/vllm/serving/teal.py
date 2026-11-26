@@ -84,7 +84,7 @@ def teal_thresholds(technique: Technique, builder: PlanBuilder) -> tuple[dict[st
         factored. Both use the factored map's name, so the threshold of its ``down`` factor is its input threshold.
 
     Raises:
-        UnsupportedBackendError: A map lies inside a factored module that vLLM serves multiplied out.
+        UnsupportedBackendError: A map lies inside a factored module that vLLM does not serve factored.
     """
     from ....techniques.sparsity.model import teal_modules
     from .weights import dense_modules
@@ -140,8 +140,7 @@ class TealVllm(VllmTechnique):
                 "at load time. TEAL thresholds the input of a fused qkv / gate_up map once per output shard with "
                 "that shard's threshold, which needs a GEMM per shard slice of the repacked weight that these "
                 "kernels do not expose, and its speedup is a sparse GEMV over dense weights that has no "
-                "quantized counterpart. Quantize with backend='fake' (densified) or serve TEAL on the dense "
-                "weights")
+                "quantized counterpart. Serve TEAL on the dense weights, or the quantized model without TEAL")
         single, multi = teal_rows(technique, builder)
         thresholds, latent = teal_thresholds(technique, builder)
         if not thresholds and not latent:

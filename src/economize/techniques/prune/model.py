@@ -45,9 +45,8 @@ def prune_model(
         afterwards, zeros the weights already had included.
 
     All or nothing: if pruning, the calibration or the 2:4 conversion fails, every touched layer gets its original
-    weights back before the error propagates. A configuration without a real sparse storage (unstructured or N:M
-    other than 2:4 without ``semi_structured=False``) and 2:4 weights the semi-structured kernels cannot hold (no
-    CUDA sm80+ GPU, not fp16 / bf16) are refused before any weight changes (:func:`.check_storable`).
+    weights back before the error propagates. 2:4 weights the semi-structured kernels cannot hold (no CUDA sm80+
+    GPU, not fp16 / bf16) are refused before any weight changes (:func:`.check_storable`).
     """
     pruner = PRUNE_METHODS.get(config.method)()
     pattern = config.pattern

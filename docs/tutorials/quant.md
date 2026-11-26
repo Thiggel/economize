@@ -18,11 +18,10 @@ that stores the format and group size and runs on the model's device and dtype: 
 Hopper), Marlin (int4, int8 and fp8 weight-only GEMMs on sm80+), CUTLASS (int8 by int8 with `activations="int8"`) or
 torchao (tinygemm int4, int8, fp8). When none of them fits, it raises a `ConfigError` with each kernel's reason and
 the package to install (`economize[vllm]` or `economize[quant]`). A format that no kernel stores, such as `int3`, is
-refused when the configuration is built. Each kernel can also be named directly. The `fake` backend is the
-simulated reference: it keeps the dequantized weights in the model's dtype, so its outputs are those of the
-quantized model while it saves neither memory nor time, and `model.simulations()` says so. `compressed-tensors`
-records the codes for an export that vLLM, SGLang and `transformers` load. Quantization rewrites the base weights in
-place, so the technique cannot be detached.
+refused when the configuration is built. Each kernel can also be named directly. `compressed-tensors` is
+export-only: it records the codes for a checkpoint that vLLM and SGLang serve with their own kernels, and the
+quantized model refuses a forward pass in PyTorch, since its dense weights would spend the unquantized model's
+memory and time. Quantization rewrites the base weights in place, so the technique cannot be detached.
 
 ## Setup
 
@@ -63,8 +62,8 @@ print(dense_ppl, perplexity(model, windows))
 
 `bits_per_weight` counts the codes, the scales and the zero points, so int4 with groups of 128 stores a little more
 than 4 bits per weight. For a bf16 model with vLLM installed, `auto` chooses Marlin on an A100 and Machete on an H100,
-and without vLLM torchao's tinygemm kernel. (The page's tests run on a CPU, where no int4 kernel exists, with
-`backend="fake"`.)
+and without vLLM torchao's tinygemm kernel. (The page's tests run on a CPU, where no int4 kernel exists, with the
+dequantized reference of the test suite, which computes the same numbers.)
 
 ## Methods
 
@@ -88,7 +87,7 @@ print(perplexity(model, windows))
 
 ## Kernels and the saving
 
-Every backend except `fake` realizes the saving. torchao's int8 W8A8 path (per-channel symmetric weights, inputs
+Every backend that runs in PyTorch realizes the saving. torchao's int8 W8A8 path (per-channel symmetric weights, inputs
 quantized per token, int8 by int8 matrix products) runs on the CPU as well as on CUDA GPUs:
 
 ```python
@@ -154,8 +153,7 @@ llm = plan.llm()
 `quant` runs last among the weight transforms, so it quantizes the weights that pruning, low rank or a Hadamard
 rotation produced. A rotation before GPTQ removes outlier channels from the inputs it quantizes
 ([Hadamard rotations](rotate.md)). The sparse kernels of TEAL, CATS and Deja Vu read dense floating-point weights,
-so they are refused next to the packed weights of a real backend; `backend="fake"` keeps dense weights and combines
-with them, without saving weight memory. Removing whole layers first leaves fewer maps to quantize:
+so they are refused next to packed quantized weights. Removing whole layers first leaves fewer maps to quantize:
 
 ```python
 from economize.techniques.prune import DepthPruneConfig

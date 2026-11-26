@@ -11,7 +11,7 @@ engine it uses) and its :class:`Support` level, refuses what SGLang cannot expre
 under ``model/``, a drafter under ``drafter/`` and ``economize_sglang.json``, the :class:`SglangPlan` with the
 ``sglang.Engine`` / ``sglang.launch_server`` arguments. The plan builder reuses vLLM's
 :class:`~economize.backends.vllm.serving.base.PlanBuilder` (its ``engine`` dict holds SGLang server arguments), so
-the weight rewriters of the vLLM layer (densification, compressed-tensors export) serve both engines. Nothing here
+the weight rewriters of the vLLM layer (merged LoRA, compressed-tensors export) serve both engines. Nothing here
 imports ``sglang`` or ``vllm``; :meth:`SglangPlan.engine` imports ``sglang`` when it starts an engine.
 """
 

@@ -24,6 +24,7 @@ from economize.techniques.eagle.formats import config_from_eagle, state_from_eag
 from economize.techniques.hass import HassDistill
 from economize.train import default_objective, fit
 from helpers import PROMPT_LEN, VOCAB, make_tiny_model, perturb, reference_greedy
+from references import MaskedPruneConfig
 
 LAYERS = 6
 HIDDEN = 64
@@ -333,10 +334,10 @@ def test_cost_log_has_one_draft_layer_event_per_draft_step(trained: SimpleNamesp
 
 
 def test_eagle_on_a_pruned_model_equals_its_greedy(trained: SimpleNamespace, calib: torch.Tensor) -> None:
-    from economize.techniques.prune import PruneConfig
 
     base = make_tiny_model()
-    model = economize.apply(base, PruneConfig(method="wanda", sparsity="2:4", semi_structured=False), EagleConfig(),
+    masked = MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False)
+    model = economize.apply(base, masked, EagleConfig(),
                             decoding=DecodeConfig(cycle_length=4), calibration=calib)
     assert list(model.techniques) == ["prune", "eagle"]
     model.techniques["eagle"].load_state_dict(trained.model.techniques["eagle"].state_dict())

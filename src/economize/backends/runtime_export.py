@@ -7,8 +7,9 @@ An export runtime does the same with three parts:
   entry-point group, so other packages add adapters), the default refusal of each technique family, and the roles
   that a file can hold once (one draft model, one KV-cache type);
 * :class:`ExportTechnique` adapters with the :class:`~economize.backends.vllm.serving.base.Support` level of the
-  vLLM adapters: ``NATIVE`` (the runtime runs the technique and realizes its saving), ``DENSIFIED`` (the runtime runs
-  the technique's dense equivalent: same outputs, no saving) and ``UNSUPPORTED`` (refused with the reason);
+  vLLM adapters: ``NATIVE`` (the runtime runs the technique and realizes its saving) and ``UNSUPPORTED`` (refused
+  with the reason; a technique whose saving the file format cannot keep, such as dequantized or masked dense
+  weights, is refused instead of being written dense);
 * an :class:`ExportBuilder` that the adapters fill (the quantized maps a runtime stores in its own format, the draft
   model, the runtime settings) and that the runtime's writer turns into files and a :class:`RuntimeExport`.
 
@@ -16,9 +17,9 @@ Every technique has a status on every runtime without a line per technique: a te
 adapter gets the refusal of its family (:attr:`ExportRuntime.defaults`), or the runtime's fallback refusal for a
 family the runtime does not list. :meth:`ExportRuntime.support` is what :func:`economize.backend_support` reads.
 
-A densified or otherwise simulated export warns with :class:`~economize.SimulatedPathWarning`, and its
-:attr:`RuntimeExport.simulated` is ``True``: its quality numbers are valid, its memory and speed numbers are not
-those of the technique.
+An export that does not realize all of a technique's saving (an adapter's :attr:`ExportTechnique.simulation`)
+warns with :class:`~economize.SimulatedPathWarning`, and its :attr:`RuntimeExport.simulated` is ``True``: its
+quality numbers are valid, its memory and speed numbers are not those of the technique.
 """
 
 from __future__ import annotations
@@ -79,8 +80,7 @@ class ExportTechnique:
     reason : str
         For ``UNSUPPORTED``, why (shown in the error); for the others, what the runtime runs.
     simulation : Simulation or None
-        For an adapter whose level is not ``DENSIFIED`` but whose export does not realize all of the technique's
-        saving, what is not realized.
+        For an adapter whose export does not realize all of the technique's saving, what is not realized.
     """
 
     technique: ClassVar[str] = ""
@@ -370,9 +370,7 @@ class ExportRuntime:
             builder.claim(adapter.role, name)
             level = adapter.level(config_of(technique))
             builder.supports[name] = level
-            if level is Support.DENSIFIED:
-                builder.simulated[name] = f"{self.title} runs its dense equivalent"
-            elif adapter.simulation is not None:
+            if adapter.simulation is not None:
                 builder.simulated[name] = adapter.simulation.reason
             steps.append((adapter, technique))
         if Role.DRAFT_OPTION in builder.roles and Role.DRAFTER not in builder.roles:
@@ -497,19 +495,6 @@ class ExportBuilder:
     def note(self, owner: str, text: str) -> None:
         """Add a remark of ``owner`` to the manifest."""
         self.notes.append(f"{owner}: {text}")
-
-    def densify(self, owner: str, why: str) -> None:
-        """Record that the export runs ``owner`` as its dense equivalent after all (found while contributing).
-
-        Parameters
-        ----------
-        owner : str
-            The technique name.
-        why : str
-            What the runtime runs in its place.
-        """
-        self.supports[owner] = Support.DENSIFIED
-        self.simulated[owner] = why
 
     def path(self, *parts: str) -> Path:
         """A path inside the export folder.

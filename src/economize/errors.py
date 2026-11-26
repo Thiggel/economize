@@ -71,8 +71,8 @@ class UntestedEngineWarning(UserWarning):
 
 
 class SimulatedPathWarning(UserWarning):
-    """A technique attached on a path that reproduces its outputs without realizing its saving (fake quantization,
-    masked eviction; see :class:`~economize.Simulation`). Quality numbers are valid; memory and speed numbers of the
+    """A technique attached on a path that reproduces its outputs without realizing its saving (a dequantized
+    or masked reference; see :class:`~economize.Simulation`). Quality numbers are valid; memory and speed numbers of the
     path are not those of the technique."""
 
 

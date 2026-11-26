@@ -7,10 +7,10 @@ whether the engine serves the technique and how. :func:`serving_support` turns t
 * no adapter, or level ``UNSUPPORTED``: :attr:`~SupportStatus.UNSUPPORTED`, with the adapter's reason (its
   ``reason_of`` for the configuration when it defines one, else its ``reason``);
 * level ``DENSIFIED``: :attr:`~SupportStatus.SIMULATED`; the engine runs the technique's weights multiplied out, so
-  none of the technique's savings (:attr:`~economize.TechniqueInfo.saves`) is realized;
-* an adapter that declares a ``simulation`` (or returns one from ``simulation_of`` for the configuration: FP4
-  weights before Blackwell; KIVI's cache keeps the dense entries beside the codes, pruned weights
-  are served dense): :attr:`~SupportStatus.SIMULATED` with it;
+  none of the technique's savings (:attr:`~economize.TechniqueInfo.saves`) is realized (no shipped weight adapter
+  uses this level: they serve a technique in its own format or refuse it);
+* an adapter that declares a ``simulation`` (or returns one from ``simulation_of`` for the configuration):
+  :attr:`~SupportStatus.SIMULATED` with it;
 * otherwise :attr:`~SupportStatus.REAL`.
 
 The level is the configured one when the configuration is known (an adapter's ``level`` reads only

@@ -3,10 +3,9 @@
 The export is an ``mlx_lm`` model folder. What ``mlx_lm`` realizes of economize's techniques:
 
 * weights: integer codes of 2 to 8 bits in contiguous groups of 32, 64 or 128 are stored as MLX's affine
-  quantization (``QuantizedLinear``: packed codes, scales, biases); other codes and the ``fake`` backend are written
-  dequantized; a depth-pruned model is a plain model; pruning, low rank and LittleBit are refused (``mlx_lm``
-  builds its models from its own architecture code, one dense weight per linear map, and has no sparse kernel),
-  except the explicit masked-dense pruning reference ``prune(semi_structured=False)``, written dense;
+  quantization (``QuantizedLinear``: packed codes, scales, biases); other codes are refused; a depth-pruned model is
+  a plain model; pruning, low rank and LittleBit are refused (``mlx_lm`` builds its models from its own
+  architecture code, one dense weight per linear map, and has no sparse kernel);
 * drafting: a separate draft model (``draft_model``, ``placed_draft_model``) becomes ``mlx_lm.generate
   --draft-model`` (``mlx_lm``'s speculative decoding);
 * KV eviction: StreamingLLM with 4 sinks (``kv_evict(method="streaming")``) is ``mlx_lm``'s rotating cache
@@ -67,9 +66,9 @@ class MlxQuant(QuantExport):
     """``quant``: integer codes are stored as MLX affine quantization (``scales * code + biases``).
 
     The codes are copied as they are and ``biases = -scale * zero``; scales and biases are stored in the export's
-    float type, so a float16 or bfloat16 export rounds them. A weight with ``act_order`` groups or an input width
-    its group size does not divide is written dequantized (the export then reports ``DENSIFIED``). Other formats
-    and group sizes other than 32, 64 or 128 are refused; ``backend="fake"`` is written dequantized.
+    float type, so a float16 or bfloat16 export rounds them. Other formats and group sizes other than 32, 64 or 128
+    are refused; a weight with ``act_order`` groups or an input width its group size does not divide makes the export
+    raise before anything is written.
     """
 
     reason = ("int2-int8 codes of the auto, compressed-tensors, marlin, machete and torchao backends in groups of 32, "

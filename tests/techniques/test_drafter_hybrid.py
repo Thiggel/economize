@@ -27,6 +27,7 @@ from economize.techniques.frspec import FRSpecDrafter
 from economize.techniques.hybrid import HybridConfig, HybridDrafter, merge_drafts
 from economize.techniques.lookup import LookupConfig, LookupDrafter
 from helpers import VOCAB, ScriptedDrafter, ScriptedTreeDrafter, make_tiny_model, perturb, reference_greedy
+from references import MaskedPruneConfig
 
 JUMP = JumpConfig(target_layer=2, source_layer=4)
 
@@ -93,8 +94,7 @@ def test_fallback_must_draft() -> None:
     from economize.techniques.prune import PruneConfig
 
     with pytest.raises(ConfigError, match="draft"):
-        economize.apply(make_tiny_model(), HybridConfig(fallback=PruneConfig(method="magnitude", sparsity=0.5,
-                                                                             semi_structured=False)))
+        economize.apply(make_tiny_model(), HybridConfig(fallback=PruneConfig(method="magnitude")))
 
 
 # ---- merging and the per-row choice --------------------------------------------------------------------------------
@@ -237,11 +237,10 @@ def test_save_and_load_round_trip(tmp_path) -> None:
 
 
 def test_hybrid_on_a_pruned_model_equals_its_greedy(calib) -> None:
-    from economize.techniques.prune import PruneConfig
 
     base = _copying_model()
     model = economize.apply(
-        base, PruneConfig(method="wanda", sparsity="2:4", semi_structured=False), HybridConfig(fallback=JUMP),
+        base, MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False), HybridConfig(fallback=JUMP),
         decoding=DecodeConfig(cycle_length=4), calibration=calib)
     perturb(model.techniques["hybrid"].fallback, std=0.05, seed=3)
     assert list(model.techniques) == ["prune", "hybrid"]

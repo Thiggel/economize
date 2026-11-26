@@ -23,7 +23,7 @@ studies:
     command: effeval repro run B1
     result: data/results/B1.json
     note: >-
-      Weights are quantized with the reference numerics (backend "fake"), so the study measures quality, not speed.
+      Weights were quantized with the dequantized reference numerics of economize 0.7 and earlier (backend "fake", since removed), so the study measures quality, not speed; a rerun uses a kernel backend.
       GPTQ calibrates on 128 random C4 sequences of 2048 tokens and AWQ on 128 blocks of 512 tokens from the Pile
       validation set; the three seeds draw different samples.
     rows:

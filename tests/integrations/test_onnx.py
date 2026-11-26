@@ -29,9 +29,10 @@ from economize.techniques.draft_model.config import DraftModelConfig
 from economize.techniques.kv_quant.fp8 import FP8KVConfig
 from economize.techniques.lookup.config import LookupConfig
 from economize.techniques.lowrank.config import LowRankConfig
-from economize.techniques.prune import PruneConfig
 from economize.techniques.quant import QuantConfig
+from economize.techniques.quant._reference import dequantized_forward
 from helpers import make_family_model, make_tiny_model, reference_greedy
+from references import MaskedPruneConfig
 
 BATCH = [list(range(3, 20)), list(range(23, 40))]
 PROMPT = [5, 9, 11, 3, 7, 21, 8]
@@ -42,7 +43,7 @@ def _quant(fmt: str = "int4", symmetric: bool = False, backend: str = "compresse
 
 
 def _logits(model: nn.Module) -> np.ndarray:
-    with torch.no_grad():
+    with torch.no_grad(), dequantized_forward():
         return model(torch.tensor(BATCH)).logits.float().numpy()
 
 
@@ -54,7 +55,7 @@ def _onnx_logits(export: RuntimeExport) -> np.ndarray:
 
 
 def _greedy(model: nn.Module, max_new: int = 10) -> list[int]:
-    with torch.no_grad():
+    with torch.no_grad(), dequantized_forward():
         return reference_greedy(model, torch.tensor(PROMPT), max_new).tolist()
 
 
@@ -101,7 +102,7 @@ def test_quant_levels() -> None:
     adapter = OnnxQuant()
     assert adapter.level(_quant("int4")) is Support.NATIVE
     assert adapter.level(_quant("int8", symmetric=True, backend="marlin")) is Support.NATIVE
-    assert adapter.level(_quant("int4", backend="fake")) is Support.DENSIFIED
+    assert adapter.level(_quant("int4", backend="reference")) is Support.UNSUPPORTED  # no codes to store
     assert adapter.level(_quant("fp8", backend="compressed-tensors")) is Support.UNSUPPORTED  # no fp8 MatMulNBits
     assert "MatMulNBits form" in adapter.reason_for(_quant("fp8", backend="compressed-tensors"))
     w8a8 = QuantConfig(format="fp8", group_size=None, backend="torchao", fp8_activations=True)
@@ -112,12 +113,9 @@ def test_codes_without_a_matmul_nbits_form_are_refused() -> None:
     model = economize.apply(make_tiny_model(num_layers=2), _quant("int3"))
     with pytest.raises(UnsupportedBackendError, match="MatMulNBits form"):
         check_onnx(model)
-    reference = economize.apply(make_tiny_model(num_layers=2), _quant("int3", backend="fake"))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", SimulatedPathWarning)
-        builder = check_onnx(reference)
-    assert builder.supports["quant"] is Support.DENSIFIED  # the explicit reference is written dequantized
-    assert not builder.quantized
+    reference = economize.apply(make_tiny_model(num_layers=2), _quant("int3", backend="reference"))
+    with pytest.raises(UnsupportedBackendError, match="hold no codes"):
+        check_onnx(reference)  # dequantized weights are never written as a dense stand-in
 
 
 def test_nbits_reason() -> None:
@@ -211,13 +209,14 @@ def test_quant_codes_run_as_matmul_nbits(tmp_path: Path, fmt: str) -> None:
     assert tokens[0, len(PROMPT):].tolist() == _greedy(model)
 
 
-def test_prune_is_refused_and_its_reference_densified() -> None:
-    pruned = economize.apply(make_tiny_model(num_layers=2), PruneConfig(method="magnitude", semi_structured=False))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", SimulatedPathWarning)
-        assert check_onnx(pruned).supports["prune"] is Support.DENSIFIED
+def test_prune_is_refused_with_its_reason() -> None:
+    """ONNX Runtime has no 2:4 sparse kernel, so no pruned model is exported, not even the dense test reference."""
+    masked = MaskedPruneConfig(method="magnitude", semi_structured=False)
+    pruned = economize.apply(make_tiny_model(num_layers=2), masked)
+    with pytest.raises(UnsupportedBackendError, match=r"2:4 sparse kernel.*dense cost"):
+        check_onnx(pruned)
     refused = economize.backend_support("prune")["onnx"]
-    assert refused.status.value == "unsupported" and "semi_structured=False" in refused.detail
+    assert refused.status.value == "unsupported" and "dense cost" in refused.detail
 
 
 def _initializers(export: RuntimeExport) -> dict[str, int]:

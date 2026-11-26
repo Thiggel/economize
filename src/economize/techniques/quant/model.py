@@ -13,7 +13,6 @@ from torch import Tensor, nn
 from ...errors import ConfigError
 from .._weights.layerwise import require_calibration, resolve_layers, rewrite_layerwise, target_linears
 from .._weights.transaction import WeightTransaction
-from . import activations
 from .backends import QUANT_BACKENDS
 from .config import DraftQuantConfig, QuantConfig
 from .grid import QuantizedWeight, bind_shards, quantize_rtn
@@ -130,7 +129,7 @@ def quantize_model(
     changes, and if a method or a conversion fails later, every parameter of the layers touched so far (also norms
     and maps that AWQ rescaled) gets its original value back before the error propagates. The originals of the
     layer being quantized are kept on the CPU until the call returns, so the peak host memory grows by the
-    parameters of the selected layers. Activation-quantization hooks (``config.activations``) installed so far are
+    parameters of the selected layers. What the backend added besides the weights (activation marks, recorded codes) is
     removed as well.
     """
     method = QUANT_METHODS.get(config.method)()
@@ -173,8 +172,8 @@ def quantize_model(
             )
             convert_pending()
     except BaseException:
-        for module in targets.values():  # the transaction restores parameters, not activation hooks
-            activations.uninstall(module)
+        for module in targets.values():  # the transaction restores parameters, not hooks or recorded codes
+            backend.release(module)
         raise
     return summary.as_dict(config, config.method, backend.resolved(config))
 
