@@ -360,6 +360,16 @@ def test_vocabulary_check() -> None:
         check_vocabularies(None, None, 128, 160)
 
 
+def test_vocabulary_check_tolerates_pruned_draft_tokens() -> None:
+    """A draft token that holds the place of a pruned one (Gemma 4 E2B's ``<glitch_pruned_N>``) gives a warning;
+    any other disagreement next to it stays an error."""
+    model = _tokenizer(["a", "b", "c", "d"])
+    with pytest.warns(UserWarning, match=r"pruned 1 of the model's tokens .*id 2 is 'c'"):
+        check_vocabularies(model, _tokenizer(["a", "b", "<glitch_pruned_2>", "d"]), 4, 4)
+    with pytest.warns(UserWarning, match="pruned 1"), pytest.raises(ConfigError, match=r"1 token ids .* id 3 is 'd'"):
+        check_vocabularies(model, _tokenizer(["a", "b", "<glitch_pruned_2>", "x"]), 4, 4)
+
+
 def test_attach_checks_the_draft_vocabulary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _small_vocab_lm(100).save_pretrained(tmp_path)
     with pytest.warns(UserWarning, match="beyond the vocabulary"):
