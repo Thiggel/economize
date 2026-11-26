@@ -38,6 +38,16 @@ def _prompts(seed: int = 1, lengths: tuple[int, ...] = (12, 7, 20)) -> list[torc
     return [torch.randint(1, VOCAB, (n,), generator=generator) for n in lengths]
 
 
+def _gentle(base: torch.nn.Module, scale: float = 0.03) -> torch.nn.Module:
+    """``base`` with the output projections of its attention and MLP scaled by ``scale``. Below 1, skipping a
+    sublayer barely moves the residual stream, so skip sets agree with the full model often enough to be modelled
+    faster than plain decoding (the random tiny model is borderline); above 1, no skip set is."""
+    for name, parameter in base.named_parameters():
+        if name.endswith(("o_proj.weight", "down_proj.weight")):
+            parameter.mul_(scale)
+    return base
+
+
 def _model(config: KnapSpecConfig, base: torch.nn.Module | None = None, **decoding: Any) -> Any:
     return economize.apply(base if base is not None else make_tiny_model(), config,
                            decoding=DecodeConfig(**decoding) if decoding else None)
@@ -152,7 +162,7 @@ def _brute_force(runner, skipper, tokens: SearchTokens, cache, ctx, budget: int,
 
 
 def test_search_returns_valid_plans_close_to_brute_force() -> None:
-    base = make_tiny_model(num_layers=3)
+    base = _gentle(make_tiny_model(num_layers=3))
     adapter = adapter_for(base)
     runner, skipper = LayerRunner(adapter), SublayerSkipper(adapter)
     ids = torch.randint(1, VOCAB, (1, 10), generator=torch.Generator().manual_seed(4))
@@ -162,8 +172,8 @@ def test_search_returns_valid_plans_close_to_brute_force() -> None:
     search = KnapsackSearch(skipper, (1, 2, 3), min_similarity=-1.0, max_skip_fraction=1.0, max_draft=4)
     assert search.weights(latency, 10) == (1, 2, 1e-4)
     plan, stats = search(runner, cache, tokens, latency)
-    assert isinstance(plan, SkipPlan) and 1 <= plan.draft_length <= 4
-    assert plan.skipped_weight == len(plan.attention) + 2 * len(plan.mlp) <= 9
+    assert isinstance(plan, SkipPlan) and plan.drafts and 1 <= plan.draft_length <= 4
+    assert 0 < plan.skipped_weight == len(plan.attention) + 2 * len(plan.mlp) <= 9
     assert stats.layer_tokens > 0 and stats.head_tokens > 0
     # the program's similarity per budget is that of a real skip set: at most the brute-force optimum
     best = _brute_force(runner, skipper, tokens, cache, ctx, 9, (1, 2))
@@ -191,6 +201,50 @@ def test_search_respects_the_budget_threshold_and_kept_layers() -> None:
     assert strict.skipped_weight == 0 or strict.similarity >= 1.0 - 1e-6
 
 
+def _choose(search: KnapsackSearch, acceptance: dict[int, float]) -> SkipPlan:
+    """``search``'s choice among the empty set and one MLP skip of layer 1 (weight 2) on 3 layers, at latencies of
+    weights 1 (attention) and 2 (MLP): ``t_target = 9 Delta``, the skip set drafts at ``7 Delta``."""
+    latency = SublayerLatency(2e-4, 0.0, 1e-4)
+    states = {j: torch.zeros(1) for j in acceptance}
+    choices = [{}, {2: True}, {}, {}, {}, {}]
+    return search._choose(choices, states, acceptance, dict.fromkeys(acceptance, 0.9), 9, 1e-4, latency, 10, 1, 2)
+
+
+def test_the_empty_skip_set_never_wins_and_unprofitable_sets_give_the_plain_plan() -> None:
+    """The empty set is plain decoding (``alpha = 1`` at the full model's cost, speed ``1 / t_target`` at any
+    ``gamma``), so it never competes: a skip set is chosen when it is modelled faster than plain decoding, the plain
+    plan (no drafts) otherwise."""
+    skipper = SublayerSkipper(adapter_for(make_tiny_model(num_layers=3)))
+    search = KnapsackSearch(skipper, (1, 2, 3), min_similarity=-1.0, max_skip_fraction=1.0, max_draft=4)
+    plain_speed = 1 / 9e-4
+    plan = _choose(search, {0: 1.0, 2: 0.2})  # best: (1 + 0.2) / (7 + 9) Delta < 1 / (9 Delta)
+    assert plan == SkipPlan.plain(plan.speed) and not plan.drafts and plan.key == ((), ())
+    assert math.isclose(plan.speed, plain_speed)
+    plan = _choose(search, {0: 1.0, 2: 0.95})
+    assert plan.drafts and plan.mlp == {1} and not plan.attention and plan.skipped_weight == 2
+    assert plan.speed > plain_speed and plan.acceptance == 0.95
+    assert not _choose(search, {0: 1.0}).drafts  # nothing survived the pruning but the empty set
+
+
+def test_a_model_without_a_profitable_skip_set_decodes_plainly() -> None:
+    """With residual branches ten times larger no skip set agrees with the full model often enough (a set saves at
+    most half the time, so it would need ``alpha > 0.5``): every search returns the plain plan, the drafter
+    proposes nothing and the output is plain greedy decoding."""
+    base = _gentle(make_tiny_model(), 10.0)
+    model = _model(KnapSpecConfig(latency=FLAT, min_similarity=-1.0, max_skip_fraction=0.5), base, cycle_length=5)
+    prompt = _prompts()[0]
+    result = model.decode(prompt, 24)
+    assert torch.equal(result.tokens, reference_greedy(base, prompt, 24))
+    technique = model.techniques["knapspec"]
+    assert technique.plan is not None and not technique.plan.drafts
+    assert any(e.kind == SEARCH_COST for e in result.cost.events)
+    assert not any(e.kind.startswith("draft") for e in result.cost.events)
+    with pytest.raises(ConfigError, match="plain decoding"):
+        from economize.techniques.knapspec.export import KnapSpecDrafterSpec
+
+        KnapSpecDrafterSpec.of(technique)
+
+
 def test_measured_latencies_are_positive() -> None:
     base = make_tiny_model()
     adapter = adapter_for(base)
@@ -204,7 +258,7 @@ def test_measured_latencies_are_positive() -> None:
 @pytest.mark.parametrize("cycle_length", [1, 3, 6])
 @pytest.mark.parametrize("interval", [4, 128])
 def test_greedy_knapspec_equals_plain_greedy(cycle_length: int, interval: int) -> None:
-    base = make_tiny_model()
+    base = _gentle(make_tiny_model())
     model = _model(KnapSpecConfig(latency=FLAT, interval=interval, min_similarity=-1.0), base=base,
                    cycle_length=cycle_length)
     prompts = _prompts()
@@ -212,6 +266,8 @@ def test_greedy_knapspec_equals_plain_greedy(cycle_length: int, interval: int) -
     results = model.decode_batch(prompts, new)
     for prompt, result, n in zip(prompts, results, new):
         assert torch.equal(result.tokens, reference_greedy(base, prompt, n))
+    if cycle_length > 1:
+        assert any(k > 0 for result in results for k, _ in result.acceptance), "no draft was proposed"
 
 
 @pytest.mark.parametrize("family", ["gemma2", "olmo2", "gemma4_text", "gemma4_text_moe", "llama"])
@@ -239,7 +295,8 @@ def test_the_first_proposal_measures_latencies_and_searches() -> None:
 
 # ---- costs ---------------------------------------------------------------------------------------------------------
 def test_cost_log_holds_the_searches_and_the_layers_of_the_plan() -> None:
-    model = _model(KnapSpecConfig(latency=FLAT, interval=10, min_similarity=-1.0), cycle_length=4)
+    model = _model(KnapSpecConfig(latency=FLAT, interval=10, min_similarity=-1.0), _gentle(make_tiny_model()),
+                   cycle_length=4)
     result = model.decode(_prompts()[0], 40)
     events = result.cost.events
     searches = [e for e in events if e.kind == SEARCH_COST]
@@ -253,13 +310,15 @@ def test_cost_log_holds_the_searches_and_the_layers_of_the_plan() -> None:
             if plan_layers is None:
                 plan_layers = event.layer_indices
             assert event.layer_indices == plan_layers
-    assert sum(1 for e in events if e.kind == "draft") == sum(k for k, _ in result.acceptance)
+    drafts = sum(1 for e in events if e.kind == "draft")
+    assert drafts == sum(k for k, _ in result.acceptance) and drafts > 0
 
 
 def test_draft_length_follows_the_plan() -> None:
-    model = _model(KnapSpecConfig(latency=FLAT, max_draft=2, min_similarity=-1.0), cycle_length=6)
+    model = _model(KnapSpecConfig(latency=FLAT, max_draft=2, min_similarity=-1.0), _gentle(make_tiny_model()),
+                   cycle_length=6)
     result = model.decode(_prompts()[1], 30)
-    assert all(k <= 2 for k, _ in result.acceptance)
+    assert all(k <= 2 for k, _ in result.acceptance) and any(k > 0 for k, _ in result.acceptance)
 
 
 # ---- save and load -------------------------------------------------------------------------------------------------
@@ -360,7 +419,7 @@ def test_skip_set_graphs_are_private_and_least_recently_used(monkeypatch) -> Non
 def test_reuse_plan_keeps_the_skip_set_across_generations(reuse: bool) -> None:
     """With ``reuse_plan`` a generation shorter than ``interval`` drafts with the previous generation's skip set
     and searches only once ``interval`` tokens were decoded over generations; output stays plain greedy."""
-    base = make_tiny_model()
+    base = _gentle(make_tiny_model())
     model = _model(KnapSpecConfig(latency=FLAT, interval=50, min_similarity=-1.0, max_draft=4, prompt_tokens=8,
                                   reuse_plan=reuse), base, cycle_length=5)
     prompts = _prompts(lengths=(12, 7, 20, 9))
@@ -369,8 +428,12 @@ def test_reuse_plan_keeps_the_skip_set_across_generations(reuse: bool) -> None:
         result = model.decode(prompt, 20)
         assert torch.equal(result.tokens, reference_greedy(base, prompt, 20))
         searches.append(sum(1 for e in result.cost.events if e.kind == SEARCH_COST))
-    # without reuse: one search per generation; with it: the first generation, then about every 50 tokens
-    assert searches == ([1, 1, 1, 1] if not reuse else [1, 0, 1, 0]), searches
+    # without reuse: one search per generation; with it: the first generation, then about every 50 tokens (counted
+    # at the proposals, so the third or the fourth generation searches again)
+    if reuse:
+        assert searches[:2] == [1, 0] and sum(searches) == 2, searches
+    else:
+        assert searches == [1, 1, 1, 1], searches
 
 
 # ---- CUDA ----------------------------------------------------------------------------------------------------------

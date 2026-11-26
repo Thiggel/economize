@@ -15,6 +15,11 @@ of recent tokens whose greedy token it agrees on with the full model). The searc
 ``sum_{k=0..gamma} alpha^k / (gamma * t_draft + t_target)``, with ``t_draft = (K - j) Delta`` and
 ``t_target = L (t_attn(n) + t_mlp)``.
 
+Only non-empty skip sets (``j > 0``) compete. The empty set has ``alpha = 1`` and a modelled speed of exactly
+``1 / t_target`` at every ``gamma``, which is plain decoding: drafting with the full model and verifying the drafts
+costs more than that in practice. When no non-empty set beats ``1 / t_target``, the search returns the plain plan
+(``draft_length = 0``) and the drafter proposes nothing until the next search.
+
 Approximation: a candidate's attention reads the exact K/V of the recent tokens from the cache (its own K/V are not
 written), so every candidate attends over the full model's keys and values of earlier positions. The paper does not
 say how the candidates' attention gets its keys; recomputing them per candidate would run the whole context.
@@ -45,7 +50,8 @@ class SkipPlan:
     Attributes:
         attention: Layers (1-indexed) whose attention a draft step skips.
         mlp: Layers whose MLP a draft step skips (a layer in both is skipped whole).
-        draft_length: Draft tokens per cycle (``gamma``).
+        draft_length: Draft tokens per cycle (``gamma``); ``0`` is the plain plan (:meth:`plain`): no skip set is
+            modelled faster than plain decoding, so the drafter proposes nothing.
         acceptance: Estimated acceptance rate of a draft token (``alpha``).
         skipped_weight: Skipped latency weight ``j`` (in units of ``Delta``).
         speed: Modelled tokens per second of the choice.
@@ -59,6 +65,16 @@ class SkipPlan:
     skipped_weight: int = 0
     speed: float = 0.0
     similarity: float = 1.0
+
+    @classmethod
+    def plain(cls, speed: float = 0.0) -> SkipPlan:
+        """The plan that drafts nothing (plain decoding until the next search), at modelled speed ``speed``."""
+        return cls(draft_length=0, speed=speed)
+
+    @property
+    def drafts(self) -> bool:
+        """Whether the plan proposes draft tokens (``False`` for the plain plan)."""
+        return self.draft_length > 0
 
     @property
     def key(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -145,7 +161,7 @@ class KnapsackSearch:
         weight = (valid.float() / count.clamp(min=1)).to(tokens.hidden.device)
         mean_position = float((tokens.positions.float() * valid).sum() / count.clamp(min=1))
         if float(count) == 0:
-            return SkipPlan(), SearchStats(0, 0, 0)
+            return SkipPlan.plain(), SearchStats(0, 0, 0)
         w_attention, w_mlp, delta = self.weights(latency, mean_position + 1)
         total = L * (w_attention + w_mlp)
         budget = math.floor(total * self.max_skip_fraction)
@@ -232,18 +248,23 @@ class KnapsackSearch:
     def _choose(self, choices: list[dict[int, bool]], states: Mapping[int, torch.Tensor], acceptance: dict[int, float],
                 similarity: dict[int, float], total: int, delta: float, latency: SublayerLatency, length: float,
                 w_attention: int, w_mlp: int) -> SkipPlan:
-        """The (budget, draft length) pair with the highest modelled tokens per second, as a plan."""
+        """The (budget, draft length) pair with the highest modelled tokens per second, as a plan; the plain plan
+        when no non-empty skip set is modelled faster than plain decoding (``1 / t_target``)."""
         L = self.adapter.num_layers
         t_target = L * (latency.attention(length) + latency.mlp)
+        plain = 1.0 / t_target
         best: tuple[float, int, int] | None = None
         for j in states:
+            if j == 0:  # the empty set: plain decoding plus the cost of verifying full-model drafts
+                continue
             alpha = acceptance[j]
             t_draft = (total - j) * delta
             for gamma in range(1, self.max_draft + 1):
                 speed = sum(alpha ** k for k in range(gamma + 1)) / (gamma * t_draft + t_target)
                 if best is None or speed > best[0] + 1e-12 * abs(best[0]):
                     best = (speed, j, gamma)
-        assert best is not None
+        if best is None or best[0] <= plain * (1 + 1e-9):
+            return SkipPlan.plain(plain)
         speed, j, gamma = best
         attention: set[int] = set()
         mlp: set[int] = set()

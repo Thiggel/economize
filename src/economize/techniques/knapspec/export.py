@@ -107,13 +107,16 @@ class KnapSpecDrafterSpec:
 
         Raises:
             ConfigError: The technique has no skip set yet (:attr:`~KnapSpecTechnique.plan` is ``None`` before the
-                first search; a generation leaves the set of its last search in place, or set one by hand), or the
-                set skips nothing.
+                first search; a generation leaves the set of its last search in place, or set one by hand), the
+                latest search chose the plain plan, or the set skips nothing.
         """
         plan = technique.plan
         if plan is None:
             raise ConfigError("the KnapSpec technique has no skip set yet: run a generation (its search sets "
                               "technique.plan) or assign a SkipPlan to technique.plan before exporting")
+        if not plan.drafts:
+            raise ConfigError("the latest KnapSpec search chose plain decoding (no skip set was modelled faster "
+                              "than the full model): assign a SkipPlan to technique.plan before exporting")
         adapter = technique.adapter
         run = plan.run_layers(adapter.num_layers)
         whole = plan.attention & plan.mlp

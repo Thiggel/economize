@@ -38,7 +38,8 @@ class KnapSpecDrafter(SelfDrafter):
     A search runs inside :meth:`propose`, so it counts to the draft phase's wall clock, and it is logged as one
     :data:`SEARCH_COST` event per row. A draft step reads :attr:`KnapSpecTechnique.footprint`, which follows the
     current set; the step proposes ``plan.draft_length`` tokens per cycle at most (the loop's ``cycle_length`` and
-    ``min_confidence`` may stop it earlier).
+    ``min_confidence`` may stop it earlier). After a search that returns the plain plan (no skip set is modelled
+    faster than plain decoding) the drafter proposes nothing, so the loop decodes plainly until the next search.
 
     With CUDA graphs every skip set gets its own graphed step (a graph records the kernels of one set), recorded into
     a memory pool of its own (:meth:`~economize.decoding.DecodeGraphs.wrap` with ``private=True``). The drafter keeps
@@ -79,7 +80,8 @@ class KnapSpecDrafter(SelfDrafter):
         technique = self.technique
         if technique.config.reuse_plan and technique.plan is not None:
             self._carry = technique.since_search
-            self._select_graph(technique.plan.key)
+            if technique.plan.drafts:
+                self._select_graph(technique.plan.key)
         else:
             self._carry, technique.plan, technique.since_search = 0, None, 0
         self._origin = None
@@ -140,7 +142,8 @@ class KnapSpecDrafter(SelfDrafter):
         )
         plan, stats = technique.search(self.runner, self._cache, tokens, technique.latency)
         technique.plan = plan
-        self._select_graph(plan.key)
+        if plan.drafts:  # the plain plan runs no draft step, so it needs no graph
+            self._select_graph(plan.key)
         self.last_search, self.searches = stats, self.searches + 1
         L = technique.adapter.num_layers
         active = [b for b, a in enumerate(request.active) if a]
