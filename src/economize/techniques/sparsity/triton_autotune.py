@@ -8,10 +8,10 @@ over the Triton kernel). The best config differs by device and by map shape, so 
 the fastest config for every map of that shape.
 
 Calls with several rows use the ``tl.dot`` path of the kernel. They pay off only when the rows keep a common set of
-channels. The backend times that best case (rows with one magnitude pattern, 50% sparsity) at
-:attr:`AutotuneTritonBackend.probe_rows` rows against the dense matmul; when the dense matmul still wins, the map runs
-the kernel for single-row calls only and every larger call takes the dense masked path. Numbers are those of the
-``"triton"`` backend, which equal the ``"dense"`` backend up to bfloat16 accumulation order.
+channels. The backend times that case (rows with one magnitude pattern, 50% sparsity) at
+:attr:`AutotuneTritonBackend.probe_rows` rows, keeps the fastest config for every call of 2..16 rows and records its
+speed over the dense matmul in :attr:`Tuning.many_rows_speedup` (below 1 when cuBLAS wins even there). Numbers are
+those of the ``"triton"`` backend, which equal TEAL's ``sparsify(x, t) @ W^T`` up to the accumulation order.
 
 Timing replays a CUDA graph of several calls over weight copies that together exceed the L2 cache, so the result is
 the bandwidth-bound decode time and not the CPU launch time. Tuning a 60-layer model with five map shapes takes
@@ -45,14 +45,15 @@ class Tuning:
 
     Attributes:
         one_row: Config of single-row calls.
-        many_rows: Config of calls with 2..16 rows, or ``None`` when the dense matmul is faster there.
+        many_rows: Config of calls with 2..16 rows.
         one_row_speedup: Time of the dense matmul on the same (transposed) storage over the kernel's time, at one
-            row and 50% sparsity. That dense call is the path the map takes when the kernel does not serve a call.
-        many_rows_speedup: The same at :attr:`AutotuneTritonBackend.probe_rows` rows with shared channels.
+            row and 50% sparsity.
+        many_rows_speedup: The same at :attr:`AutotuneTritonBackend.probe_rows` rows with shared channels (below 1
+            when the dense matmul is faster even in that case).
     """
 
     one_row: GemvConfig
-    many_rows: GemvConfig | None
+    many_rows: GemvConfig
     one_row_speedup: float
     many_rows_speedup: float
 
@@ -126,14 +127,9 @@ class AutotuneTritonBackend(TritonBackend):
     reps: int = 7
 
     def configure(self, patch: _KernelPatch) -> None:
-        """Look up or time the :class:`Tuning` of the map's shape and set the patch's configs and row cutoff."""
+        """Look up or time the :class:`Tuning` of the map's shape and set the patch's configs."""
         tuning = self.tune(patch.module.weight)
-        configs = {1: tuning.one_row}
-        if tuning.many_rows is None:
-            patch.max_rows = min(patch.max_rows, 1)
-        else:
-            configs.update(dict.fromkeys(range(2, MAX_ROWS + 1), tuning.many_rows))
-        patch.configs = configs
+        patch.configs = {1: tuning.one_row, **dict.fromkeys(range(2, MAX_ROWS + 1), tuning.many_rows)}
 
     def tune(self, weight: Tensor) -> Tuning:
         """The :class:`Tuning` of ``weight``'s shape, dtype and device, timed on first use and cached."""
@@ -198,7 +194,7 @@ class AutotuneTritonBackend(TritonBackend):
         many, many_ms = best(xm, tm, _grid(*self.grid_many_rows, k=k), default_config(rows, n, k, device))
         many_speedup = time(xm, tm, None) / many_ms
         weights_t.clear()  # free the copies before the next shape
-        tuning = Tuning(one, many if many_speedup > 1.0 else None, one_speedup, many_speedup)
+        tuning = Tuning(one, many, one_speedup, many_speedup)
         logger.info(
             "TEAL autotune %dx%d %s: 1 row %s (%.2fx dense), %d rows %s (%.2fx dense)",
             n,

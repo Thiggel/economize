@@ -10,10 +10,12 @@ import torch
 import economize
 from economize import ConfigError, DecodeConfig, TopPSampler
 from economize.attention import install
-from economize.core.technique import TECHNIQUES
+from economize.core.compatibility import SupportStatus, backend_support
+from economize.core.technique import TECHNIQUES, technique_for
 from economize.decoding import CycleDecoder
 from economize.errors import EconomizeError
 from economize.techniques.draft_with import DraftWith, DraftWithConfig, DraftWithTechnique
+from economize.techniques.draft_with import technique as draft_with_technique
 from economize.techniques.frspec import FRSpecConfig
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.kv_quant import KIVIConfig
@@ -27,7 +29,7 @@ from helpers import VOCAB, make_tiny_model, reference_greedy
 NEW = [30, 21, 26]
 
 CASES: dict[str, list[Any]] = {
-    "teal": [TealConfig(sparsity=0.5, greedy_step=0.1, greedy_batches=2, backend="dense")],
+    "teal": [TealConfig(sparsity=0.5, greedy_step=0.1, greedy_batches=2, backend="reference")],
     "int8": [QuantConfig(method="rtn", format="int8", group_size=32, backend="fake")],
     "int4": [QuantConfig(method="rtn", format="int4", group_size=32, backend="fake")],
     "wanda": [PruneConfig(sparsity=0.5, semi_structured=False)],
@@ -36,11 +38,31 @@ CASES: dict[str, list[Any]] = {
     "streaming": [KVEvictConfig(method="streaming", sinks=2, recent=6)],
     "h2o": [KVEvictConfig(method="h2o", recent=4, heavy=4)],
     "teal+int4+streaming": [
-        TealConfig(sparsity=0.5, greedy_step=0.1, greedy_batches=2, backend="dense"),
+        TealConfig(sparsity=0.5, greedy_step=0.1, greedy_batches=2, backend="reference"),
         QuantConfig(method="rtn", format="int4", group_size=32, backend="fake"),
         KVEvictConfig(method="streaming", sinks=2, recent=6),
     ],
 }
+
+
+#: The refusal of held techniques that only simulate their saving (see ``simulated_held_allowed``).
+_REFUSE_SIMULATED = draft_with_technique._simulated_refusal
+
+
+@pytest.fixture(autouse=True)
+def simulated_held_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a draft view hold the CPU references above (TEAL's test reference, fake quantization, masked eviction).
+
+    A user's draft view refuses a held technique that only simulates its saving. The mechanics tested here (greedy
+    equality, untouched base weights, cache hand-off, save and load) do not depend on whether the held saving is
+    real, and the CPU has no real path for most of these techniques, so the tests lift the refusal; the refusal
+    tests below restore it.
+    """
+    monkeypatch.setattr(draft_with_technique, "_simulated_refusal", lambda name, simulation: None)
+
+
+def _refuse_simulated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(draft_with_technique, "_simulated_refusal", _REFUSE_SIMULATED)
 
 
 def _prompts(seed: int = 1, lengths: tuple[int, ...] = (12, 7, 20)) -> list[torch.Tensor]:
@@ -64,7 +86,8 @@ def _acceptance(results: list[Any]) -> float:
 # ---- configuration -------------------------------------------------------------------------------------------------
 def test_registered_and_json_round_trip() -> None:
     assert TECHNIQUES.get("draft_with") is DraftWithTechnique
-    config = DraftWith(TealConfig(sparsity=0.4, backend="dense"), KVEvictConfig(method="streaming", sinks=2, recent=6))
+    teal = TealConfig(sparsity=0.4, backend="reference")
+    config = DraftWith(teal, KVEvictConfig(method="streaming", sinks=2, recent=6))
     assert isinstance(config, DraftWithConfig) and [c.technique for c in config.techniques] == ["teal", "kv_evict"]
     assert DraftWithConfig.from_dict(config.to_dict()) == config
     assert DraftWithConfig(techniques=list(config.to_dict()["techniques"])) == config
@@ -222,7 +245,13 @@ def test_refuses_a_drafter_and_a_technique_without_a_draft_path() -> None:
 
 def test_refuses_a_technique_on_both_paths(calib: torch.Tensor) -> None:
     with pytest.raises(EconomizeError):
-        _apply(make_tiny_model(), TealConfig(backend="dense"), DraftWith(TealConfig(backend="dense")), calib=calib)
+        teal = TealConfig(backend="reference")
+        _apply(make_tiny_model(), teal, DraftWith(teal), calib=calib)
+    prune = DepthPruneConfig(layers=(2, 4), num_blocks=2)  # no exclusive family: the duplicate rule alone refuses it
+    reason = economize.incompatibility(DraftWith(prune), prune)
+    assert reason is not None and "list it once" in reason
+    with pytest.raises(EconomizeError, match="list it once"):
+        _apply(make_tiny_model(), prune, DraftWith(prune))
 
 
 def test_refuses_a_held_transform_that_precedes_an_outer_one(calib: torch.Tensor) -> None:
@@ -252,6 +281,45 @@ def test_held_eviction_keeps_every_entry_for_the_verifier(calib: torch.Tensor) -
                calib=calib)
 
 
+@pytest.mark.parametrize(
+    ("held", "reason"),
+    [
+        (TealConfig(sparsity=0.5, greedy_step=0.1, greedy_batches=2, backend="reference"), "masks the inputs"),
+        (QuantConfig(method="rtn", format="int4", group_size=32, backend="fake"), "dequantized weights"),
+    ],
+)
+def test_refuses_a_held_technique_that_only_simulates_its_saving(
+    held: Any, reason: str, calib: torch.Tensor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A draft view runs only held paths that realize their saving: a simulated one is refused at attach, and the
+    view reports no simulation of its own."""
+    _refuse_simulated(monkeypatch)
+    base = make_tiny_model()
+    before = _state(base)
+    with pytest.raises(ConfigError, match=rf"{held.technique} \(on the draft path\): .*{reason}"):
+        _apply(base, DraftWith(held), calib=calib)
+    assert all(torch.equal(before[k], v) for k, v in base.state_dict().items())
+    assert DraftWithTechnique.simulation_for(DraftWith(held)) is None
+
+
+def test_unsupported_reasons_of_held_techniques_reach_the_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The view's own cell is unsupported, never simulated: a held simulation becomes the reason of the refusal,
+    and a held technique's unsupported reason is passed on."""
+    _refuse_simulated(monkeypatch)
+    fake = DraftWith(QuantConfig(method="rtn", format="int4", group_size=32, backend="fake"))
+    reason = DraftWithTechnique.unsupported_for(fake)
+    assert reason is not None and reason.startswith("quant (on the draft path): this configuration only simulates")
+    support = backend_support(fake)["transformers"]
+    assert support.status is SupportStatus.UNSUPPORTED and support.simulation is None
+    monkeypatch.setattr(technique_for(fake.techniques[0]), "unsupported_for",
+                        classmethod(lambda cls, config=None: "needs a package that is not installed"))
+    reason = "quant (on the draft path): needs a package that is not installed"
+    assert DraftWithTechnique.unsupported_for(fake) == reason
+    layer = DraftWith(DepthPruneConfig(layers=(2, 4), num_blocks=2))
+    assert DraftWithTechnique.unsupported_for(layer) is None
+    assert backend_support(layer)["transformers"].status is SupportStatus.REAL
+
+
 # ---- GPU -----------------------------------------------------------------------------------------------------------
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
@@ -270,9 +338,12 @@ def test_graphed_draft_view_is_greedy_and_replayed(calib: torch.Tensor) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-def test_real_sparse_kernel_on_the_draft_path_leaves_the_verifier_dense(calib: torch.Tensor) -> None:
+def test_real_sparse_kernel_on_the_draft_path_leaves_the_verifier_dense(
+    calib: torch.Tensor, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The Triton TEAL kernel runs on the copies only: no simulation is reported and the base weights are kept."""
     pytest.importorskip("triton")
+    _refuse_simulated(monkeypatch)
     base = make_tiny_model().to("cuda", torch.bfloat16)
     before = _state(base)
     model = _apply(base, DraftWith(TealConfig(sparsity=0.5, allocation="uniform")), calib=calib.cuda())

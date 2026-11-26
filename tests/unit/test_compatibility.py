@@ -22,6 +22,7 @@ from economize import (
 from economize.backends.sglang.serving.base import SGLANG_TECHNIQUES
 from economize.backends.sglang.serving.weights import DelegatedSglang
 from economize.core.metadata import saving_names
+from economize.errors import UnregisteredNameError
 from economize.techniques.jump import JumpConfig
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.kv_quant import KIVIConfig
@@ -68,7 +69,7 @@ def test_one_technique_per_exclusive_family(a: str, b: str, reason: str) -> None
 @pytest.mark.parametrize(
     ("a", "b"),
     [
-        (TealConfig(backend="dense"), "quant"),
+        (TealConfig(), "kivi"),
         (PruneConfig(semi_structured=False), "quant"),
         ("jump", "kivi"),
         ("eagle3", "teal"),
@@ -126,10 +127,10 @@ DENSE_WEIGHTS = [
 @pytest.mark.parametrize("weights", PACKED_WEIGHTS, ids=["quant-auto", "torchao", "marlin", "prune-2:4", "cutlass"])
 def test_sparse_activation_kernels_refuse_packed_weights(sparse: TechniqueConfig, weights: TechniqueConfig) -> None:
     """TEAL's GEMV and the row-masked MLP GEMV read dense 16-bit weights; no kernel reads packed quantized or 2:4
-    sparse ones, so the pair is refused in both orders with the reason and the simulated alternative."""
+    sparse ones, so the pair is refused in both orders with the reason; the techniques have no other path."""
     reason = economize.incompatibility(sparse, weights)
     assert reason is not None and reason == economize.incompatibility(weights, sparse)
-    assert "reads dense floating-point weights" in reason and "backend='dense'" in reason
+    assert "reads dense floating-point weights" in reason and "only on" in reason and "backend='dense'" not in reason
     assert ("packed low-bit" if isinstance(weights, QuantConfig) else "2:4 semi-structured") in reason
 
 
@@ -141,28 +142,20 @@ def test_sparse_activation_kernels_read_dense_weights(sparse: TechniqueConfig, w
     assert economize.compatible(sparse, weights)
 
 
-@pytest.mark.parametrize(
-    "masked", [TealConfig(backend="dense"), CatsConfig(backend="dense"), DejaVuConfig(backend="dense")]
-)
-def test_the_masked_references_run_on_any_weights(masked: TechniqueConfig) -> None:
-    for weights in PACKED_WEIGHTS[:3]:
-        assert economize.compatible(masked, weights)
-
-
 def test_draft_only_quantization_leaves_the_base_weights_dense() -> None:
     assert economize.compatible("teal", "draft_quant") and economize.compatible("cats", DraftQuantConfig())
     assert TECHNIQUES.get("draft_quant").weight_storage_for(DraftQuantConfig()) is None
 
 
 def test_weight_storage_is_declared_by_the_kernels() -> None:
-    quant, prune, teal = (TECHNIQUES.get(name) for name in ("quant", "prune", "teal"))
+    quant, prune = (TECHNIQUES.get(name) for name in ("quant", "prune"))
     assert quant.weight_storage_for(QuantConfig()) is WeightStorage.QUANTIZED
     assert quant.weight_storage_for(QuantConfig(backend="fake")) is WeightStorage.DENSE
     assert prune.weight_storage_for(PruneConfig()) is WeightStorage.SEMI_STRUCTURED
     assert prune.weight_storage_for(PruneConfig(semi_structured=False)) is WeightStorage.DENSE
-    assert teal.weight_access_for(TealConfig(backend="dense")) is None
-    access = teal.weight_access_for(TealConfig())
-    assert access is not None and access.storages == frozenset({WeightStorage.DENSE})
+    for config in SPARSE_ACTIVATION_KERNELS:  # every user backend runs a kernel over dense 16-bit weights
+        access = TECHNIQUES.get(config.technique).weight_access_for(config)
+        assert access is not None and access.storages == frozenset({WeightStorage.DENSE}), config
 
 
 def test_a_recipe_refuses_sparse_activation_kernels_on_packed_weights() -> None:
@@ -194,7 +187,7 @@ def test_backends_are_reported() -> None:
 
 
 SIMULATED_REFERENCES = [
-    TealConfig(backend="dense"), KIVIConfig(storage="simulated"), KVEvictConfig(storage="masked"),
+    KIVIConfig(storage="simulated"), KVEvictConfig(storage="masked"),
     KVEvictConfig(method="h2o", heavy=4),
     PruneConfig(semi_structured=False), QuantConfig(backend="fake"),
 ]
@@ -202,12 +195,22 @@ SIMULATED_REFERENCES = [
 
 @pytest.mark.parametrize(
     "name", SIMULATED_REFERENCES,
-    ids=["teal-dense", "kivi", "kv_evict-masked", "h2o", "prune-masked", "quant-fake"],
+    ids=["kivi", "kv_evict-masked", "h2o", "prune-masked", "quant-fake"],
 )
 def test_simulated_hugging_face_paths_are_reported(name: object) -> None:
     support = economize.backend_support(name)["transformers"]  # type: ignore[arg-type]
     assert support.status is SupportStatus.SIMULATED
     assert support.simulation is not None and "saves no" in support.detail
+
+
+@pytest.mark.parametrize("config", SPARSE_ACTIVATION_KERNELS, ids=lambda c: f"{c.technique}-{c.backend}")
+def test_activation_sparsity_runs_only_on_its_kernels(config: TechniqueConfig) -> None:
+    """TEAL, CATS and Deja Vu have no masked dense backend: every configuration a user can select runs a kernel
+    that skips the dropped channels, and ``"dense"`` is refused by name."""
+    assert economize.backend_support(config)["transformers"].status is SupportStatus.REAL
+    for cls in (TealConfig, CatsConfig, DejaVuConfig):
+        with pytest.raises(UnregisteredNameError, match="'dense'"):
+            cls(backend="dense")
 
 
 def test_simulation_names_only_declared_savings() -> None:

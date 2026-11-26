@@ -71,42 +71,22 @@ except economize.ConfigError as error:
 base.set_attn_implementation("sdpa")
 ```
 
-## Gathered and masked views
+## The gathered view
 
-By default (`view="gathered"`) a draft layer after the selection attends over `budget` chunk entries plus the tail
-per KV head, gathered from the cache together with the matching columns of the attention mask, and `simulation()`
-returns `None`. The tail holds the rest of the prompt after its last whole chunk, the generated positions and the
-slack of the cache: the cache ends at the generation's capacity (the longest prompt plus the new tokens and one cycle,
-rounded up by a graphed decoder), so the tail's width is about the number of new tokens plus the spread of the
-batch's prompt lengths. It is rounded up to a multiple of 64 slots, adding fewer than 64 or a quarter of its
-width, so that similar generations share CUDA graphs. The selection step pays one host synchronization to fix that width. The draft
-steps fall back to the masked view when the chunks and the tail would be no fewer entries than the whole cache (a
-short prompt), when a row of the batch is not valid at the selection, and on a cache that shares every entry between
-the heads (DeepSeek's multi-head latent attention), where each KV head cannot read its own chunks; `simulation()`
-says so for such a model.
+A draft layer after the selection attends over `budget` chunk entries plus the tail per KV head, gathered from the
+cache together with the matching columns of the attention mask, and `simulation()` returns `None`. The tail holds the
+rest of the prompt after its last whole chunk, the generated positions and the slack of the cache: the cache ends at
+the generation's capacity (the longest prompt plus the new tokens and one cycle, rounded up by a graphed decoder), so
+the tail's width is about the number of new tokens plus the spread of the batch's prompt lengths. It is rounded up to
+a multiple of 64 slots, adding fewer than 64 or a quarter of its width, so that similar generations share CUDA
+graphs. The selection step pays one host synchronization to fix that width.
 
-`view="masked"` is the numerical reference: the layer reads its whole cache and the mask hides the entries outside
-the chunks and the tail. Both views attend over the same entries and draft the same tokens up to the summation order.
-On `sdpa` the hidden entries are still read, so `apply` raises a `SimulatedPathWarning` and `simulation()` names the
-reason. The `economize` kernel skips every block of keys hidden from all queries of a KV head, which makes the
-masked view's saving real too. A key block holds up to 64 slots, so the default `chunk_size=64` aligns the chunks with
-the kernel's blocks, and smaller chunks select more finely but skip less. The selection step itself runs the kernel's
-`sdpa` fallback:
-
-```python
-import dataclasses
-
-import economize.attention
-
-economize.attention.install()
-base.set_attn_implementation("economize")
-masked_config = dataclasses.replace(TriForceConfig(budget=1024, chunk_size=64), view="masked")
-model = economize.apply(base, masked_config, decoding=economize.DecodeConfig(cycle_length=5))
-print(model.techniques["triforce"].simulation())  # None
-result = model.decode(prompt[0], 64)
-```
-
-On a CPU the kernel falls back to `sdpa`, so the tokens are the same and nothing is skipped.
+When the chunks and the tail would be no fewer entries than the whole cache (a short prompt), or when a row of the
+batch is not valid at the selection, the draft layers read the whole cache with the entries outside the chunks and
+the tail hidden in the mask. They draft the same tokens, read no more than the gathered view would and claim no
+saving. DeepSeek's multi-head
+latent attention caches one latent per position for all heads, so each KV head cannot read its own chunks, and
+TriForce refuses such a model when it is applied (MagicDec, whose view is the same for every head, serves it).
 
 ## Decoding options
 

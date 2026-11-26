@@ -1,31 +1,26 @@
 """How a draft step's full-attention layers read the budget of a sparse draft path.
 
 A :class:`~.path.SparseKVPath` decides which cache entries a draft query may read (its budget). A
-:class:`DraftView` decides how the layer is made to read only those entries:
+:class:`DraftView` decides how the layer is made to read only those entries. The one built-in view,
+``"gathered"`` (:class:`GatheredView`), gathers the budget's K/V entries and the matching columns of the attention
+mask into tensors of the budget's width, so the layer's attention, whatever kernel runs it, computes over the budget
+only: its FLOPs and the KV bytes it reads scale with the budget instead of the context length. A layer without a
+budget narrower than its cache reads the whole cache, with the entries outside the path's rule hidden in the mask,
+and saves nothing.
 
-``"gathered"`` (:class:`GatheredView`, the default)
-    Gathers the budget's K/V entries and the matching columns of the attention mask into tensors of the budget's
-    width, so the layer's attention, whatever kernel runs it, computes over the budget only. Its FLOPs and the KV
-    bytes it reads scale with the budget instead of the context length.
-``"masked"`` (:class:`MaskedView`, the numerical reference)
-    Hides the entries outside the budget in the attention mask. Only a kernel that skips hidden keys (economize's
-    decode kernel, which skips every key block the mask hides) saves the reads; the ``sdpa`` and ``eager`` paths
-    read the whole cache and only simulate the saving.
-
-Both views give the attention over the same entries, so their drafts agree up to the summation order. New views
-subclass :class:`DraftView` and register in :data:`DRAFT_VIEWS`.
+New views subclass :class:`DraftView` and register in :data:`DRAFT_VIEWS`; a view must make the layer read fewer
+entries, never hide entries that the kernel still reads.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 
 from ..._identity import IdentityMap
-from ...core.metadata import Saving, Simulation
 from ...errors import UnsupportedModelError
 from ...registry import Registry
 
@@ -35,19 +30,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DRAFT_VIEWS",
-    "MASKED_READS",
     "DraftBudget",
     "DraftView",
     "GatheredView",
-    "MaskedView",
     "gather_entries",
     "restrict",
 ]
-
-#: How the masked view simulates a sparse draft on a kernel that reads hidden keys.
-MASKED_READS = Simulation(Saving.LATENCY, "masks the KV entries outside the draft budget, which the attention "
-                          "kernel still reads")
-
 
 def restrict(mask: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
     """``mask`` (a boolean ``sdpa`` mask or an additive ``eager`` mask, ``[B, 1, Q, K]``) hiding every key that
@@ -124,9 +112,6 @@ def _mask_memo(shared: StepMemo, kind: str) -> IdentityMap[torch.Tensor, object]
 class DraftView(ABC):
     """How a full-attention layer of a draft step is made to read the budget of its path."""
 
-    #: How the view simulates the saving on the Hugging Face attention paths (``None``: it realizes it).
-    simulation: ClassVar[Simulation | None] = None
-
     @abstractmethod
     def call(self, path: SparseKVPath, index: int, layer: LayerCall, hidden: torch.Tensor,
              args: tuple[object, ...], kwargs: dict[str, object], ctx: LayerContext, shared: StepMemo) -> torch.Tensor:
@@ -154,45 +139,23 @@ class DraftView(ABC):
         return mask
 
 
-class MaskedView(DraftView):
-    """The reference view: the layer's mask hides the entries outside the budget; the layer reads its whole cache."""
-
-    simulation = MASKED_READS
-
-    def call(self, path: SparseKVPath, index: int, layer: LayerCall, hidden: torch.Tensor,
-             args: tuple[object, ...], kwargs: dict[str, object], ctx: LayerContext, shared: StepMemo) -> torch.Tensor:
-        mask = self.mask_of(path, index, kwargs)
-        memo = _mask_memo(shared, "masked")
-        restricted = cast("torch.Tensor | None", memo.get(mask)) if path.layer_independent else None
-        if restricted is None:
-            keep = path.keep(index, mask, ctx)
-            if keep is None:
-                return path.call_dense(index, layer, hidden, args, kwargs, ctx)
-            restricted = restrict(mask, keep)
-            if path.layer_independent:
-                memo[mask] = restricted
-        kwargs["attention_mask"] = restricted
-        return layer(hidden, *args, **kwargs)
-
-
 class GatheredView(DraftView):
     """The default view: the layer attends over tensors that hold only the budget's entries.
 
     The layer writes its K/V through the cache as usual; the cache it receives returns the budget's entries
     (:func:`gather_entries`) in place of the whole buffers, and its mask is the matching columns of the step's mask
     (restricted by :attr:`DraftBudget.keep`, repeated to the query heads for a per-head budget). KV-shared layers
-    (Gemma-4) get the budget of their source's entries. A layer without a budget (the path returns ``None``, the
-    budget is no narrower than the cache, or the mask is narrower than the cache) runs on the masked view.
+    (Gemma-4) get the budget of their source's entries. A layer without a budget narrower than its cache (the path
+    returns ``None``, as TriForce does on its selecting step, or the budget is at least as wide as the cache, as for a
+    short context) reads its whole cache, which costs no more than gathering would: the mask hides the entries outside
+    :meth:`~.path.SparseKVPath.keep`, so the draft is the same on either side of that width and in eager and graphed
+    steps, and a path without a rule there (``keep`` is ``None``) runs :meth:`~.path.SparseKVPath.call_dense`. No
+    saving is claimed for such a step.
 
     The gathered tensors are copies, so formats that a cache attaches to its key buffer for a specialized kernel
     (:func:`economize.attention.attach_packed`: KIVI's codes, Quest's pages) are not used on this path; the layer
     attends over the dense entries the cache keeps next to them.
     """
-
-    simulation = None
-
-    def __init__(self) -> None:
-        self._fallback = MaskedView()
 
     def call(self, path: SparseKVPath, index: int, layer: LayerCall, hidden: torch.Tensor,
              args: tuple[object, ...], kwargs: dict[str, object], ctx: LayerContext, shared: StepMemo) -> torch.Tensor:
@@ -201,9 +164,14 @@ class GatheredView(DraftView):
         entry = cast("tuple[torch.Tensor, torch.Tensor] | None", memo.get(mask)) if path.layer_independent else None
         if entry is None:
             budget = path.budget(index, mask, ctx)
-            num_slots = ctx.cache.num_slots
-            if budget is None or budget.width >= num_slots or mask.shape[-1] < num_slots:
-                return self._fallback.call(path, index, layer, hidden, args, kwargs, ctx, shared)
+            visible = min(ctx.cache.num_slots, mask.shape[-1])
+            if budget is None or budget.width >= visible:
+                return self._whole_cache(path, index, layer, hidden, args, kwargs, ctx, mask, shared)
+            if mask.shape[-1] < ctx.cache.num_slots:
+                raise UnsupportedModelError(
+                    f"{type(path).__name__} gathers cache slots, and layer {index}'s attention mask covers "
+                    f"{mask.shape[-1]} of the cache's {ctx.cache.num_slots} slots"
+                )
             entry = (budget.slots, self._gathered_mask(mask, budget, path.group_size(index)))
             if path.layer_independent:
                 memo[mask] = entry
@@ -216,6 +184,24 @@ class GatheredView(DraftView):
             kwargs["shared_kv_states"] = {
                 name: tuple(gather_entries(t, slots) for t in value) for name, value in states.items()
             }
+        return layer(hidden, *args, **kwargs)
+
+    @staticmethod
+    def _whole_cache(path: SparseKVPath, index: int, layer: LayerCall, hidden: torch.Tensor, args: tuple[object, ...],
+                     kwargs: dict[str, object], ctx: LayerContext, mask: torch.Tensor,
+                     shared: StepMemo) -> torch.Tensor:
+        """Run layer ``index`` on its whole cache, attending to the entries of :meth:`~.path.SparseKVPath.keep`
+        (all of them, through :meth:`~.path.SparseKVPath.call_dense`, when it returns ``None``)."""
+        memo = _mask_memo(shared, "whole")
+        restricted = cast("torch.Tensor | None", memo.get(mask)) if path.layer_independent else None
+        if restricted is None:
+            keep = path.keep(index, mask, ctx)
+            if keep is None:
+                return path.call_dense(index, layer, hidden, args, kwargs, ctx)
+            restricted = restrict(mask, keep)
+            if path.layer_independent:
+                memo[mask] = restricted
+        kwargs["attention_mask"] = restricted
         return layer(hidden, *args, **kwargs)
 
     @staticmethod
@@ -242,4 +228,3 @@ class GatheredView(DraftView):
 #: Views of a sparse draft path by name (the ``view`` field of the MagicDec and TriForce configurations).
 DRAFT_VIEWS: Registry[type[DraftView]] = Registry("sparse draft view")
 DRAFT_VIEWS.register("gathered", GatheredView)
-DRAFT_VIEWS.register("masked", MaskedView)

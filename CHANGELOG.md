@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- TEAL (`TEAL_BACKENDS`) and CATS / Deja Vu (`MLP_SPARSITY_BACKENDS`) no longer register a `"dense"` backend, which
+  multiplied masked activations with the dense weights and gave the technique's quality without its saving. The
+  remaining backends (`auto`, `triton`, and for TEAL `triton_autotune`) run the sparse kernels on every sparsified
+  call, calls of more than 16 rows in blocks of 16, and backpropagate through them under autograd. They raise
+  `ConfigError` when the technique is applied, before any calibration batch is read, naming every map the kernels
+  cannot serve (no Triton or CUDA device, a CPU, float32, quantized or packed weight). The masked references live in
+  the tests (`tests/reference_backends.py`) and TEAL's calibration search keeps its own private masking hooks.
+- MagicDec and TriForce no longer offer `view="masked"`; the gathered view is the only built-in view. A draft layer
+  whose view would cover its whole cache (a short context, or a TriForce selection with an invalid row) reads the
+  whole cache with the entries outside the view masked, so its draft does not depend on the cache's width, and
+  claims no saving. TriForce refuses multi-head latent attention caches (DeepSeek-V2/V3), where each
+  KV head cannot read its own chunks, with a `ConfigError` at apply time; MagicDec serves them.
+- `DraftWith` refuses, with `ConfigError` at attach time, to hold a technique whose configuration only simulates its
+  saving, and `backend_support` gives the same reason. The unsupported reasons of a held technique are passed on as
+  `"<technique> (on the draft path): <reason>"`, so a `DraftWith` path never reports `SIMULATED`.
+  `economize.incompatibility` now also reports a technique that a `DraftWith` holds and the recipe applies to the
+  model as well ("list it once"), which before surfaced only when the recipe was applied.
+
 ## 0.7.1 (2026-11-25)
 
 ### Fixed

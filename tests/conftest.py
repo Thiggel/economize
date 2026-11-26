@@ -13,6 +13,7 @@ import pytest
 import torch
 from torch import nn
 
+import reference_backends  # noqa: F401  (registers the test-only reference backends and draft view)
 from helpers import PROMPT_LEN, VOCAB, make_tiny_model
 
 # The models are tiny: more threads only add contention, which dominates on a loaded machine.

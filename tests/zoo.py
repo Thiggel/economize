@@ -116,8 +116,8 @@ def _datastore(assets: Path) -> str:
 
 _SPECIMENS: dict[str, Callable[[Path], TechniqueConfig]] = {
     "calm": lambda _: CalmConfig(),
-    "cats": lambda _: CatsConfig(backend="dense"),
-    "dejavu": lambda _: DejaVuConfig(rank=8, fit_steps=5, fit_batch=32, backend="dense"),
+    "cats": lambda _: CatsConfig(backend="reference"),
+    "dejavu": lambda _: DejaVuConfig(rank=8, fit_steps=5, fit_batch=32, backend="reference"),
     "depth_prune": lambda _: DepthPruneConfig(),
     "dflash": lambda _: DFlashConfig(),
     "dmtd": lambda _: DmtdConfig(decoding_layers=2),
@@ -125,7 +125,7 @@ _SPECIMENS: dict[str, Callable[[Path], TechniqueConfig]] = {
     "draft_model_hier": lambda a: HierDraftModelConfig(
         model=_draft_lm(a), inner=(JumpConfig(target_layer=1, source_layer=3),), dtype="float32"
     ),
-    "draft_with": lambda _: DraftWith(TealConfig(allocation="uniform", backend="dense")),
+    "draft_with": lambda _: DraftWith(DepthPruneConfig(layers=(2, 4), num_blocks=2)),  # real on the CPU (no simulation)
     "draft_prune": lambda _: DraftPruneConfig(semi_structured=False),  # the masked dense reference runs on CPU
     "draft_quant": lambda _: DraftQuantConfig(group_size=None, backend="fake"),  # per channel: the maps are 64 wide
     "duo_attention": lambda _: DuoAttentionConfig(pattern=((0.9, 0.1),) * 6, sinks=2, recent=4),
@@ -170,7 +170,7 @@ _SPECIMENS: dict[str, Callable[[Path], TechniqueConfig]] = {
     "skipdecode": lambda _: SkipDecodeConfig(),
     "slicegpt": lambda _: SliceGPTConfig(),
     "suffix_decoding": lambda _: SuffixDecodingConfig(),
-    "teal": lambda _: TealConfig(backend="dense"),
+    "teal": lambda _: TealConfig(backend="reference"),
     "triforce": lambda _: TriForceConfig(budget=8, chunk_size=2),
     "vendor_mtp": lambda _: VendorMTPConfig(),
     "width_prune": lambda _: WidthPruneConfig(),

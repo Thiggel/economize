@@ -7,10 +7,10 @@ and 50% kept channels, and the 4864 by 896 up map of a 0.5B model at 1.04x; the 
 (weight shape, dtype, device name) and caches the fastest config.
 
 Calls with several rows use the ``tl.dot`` path of the kernel. The tuner times its best case (every row keeps the
-same channels) at :attr:`RowTuner.probe_rows` rows against the dense matmul; when the dense matmul still wins, the map
-runs the kernel for single-row calls only. Timing replays a CUDA graph of several calls over weight copies that
-together exceed the L2 cache, so the result is the bandwidth-bound decode time. :func:`clear_row_tuning_cache`
-forgets the stored choices.
+same channels) at :attr:`RowTuner.probe_rows` rows, keeps the fastest config for calls of 2..16 rows and records its
+speed over the dense matmul in :attr:`RowTuning.many_rows_speedup` (below 1 when cuBLAS wins even there). Timing
+replays a CUDA graph of several calls over weight copies that together exceed the L2 cache, so the result is the
+bandwidth-bound decode time. :func:`clear_row_tuning_cache` forgets the stored choices.
 """
 
 from __future__ import annotations
@@ -36,13 +36,14 @@ class RowTuning:
 
     Attributes:
         one_row: Config of single-row calls.
-        many_rows: Config of calls with 2..16 rows, or ``None`` when the dense matmul is faster there.
+        many_rows: Config of calls with 2..16 rows.
         one_row_speedup: Time of the dense matmul over the kernel's time at one row and 50% kept channels.
-        many_rows_speedup: The same at :attr:`RowTuner.probe_rows` rows that keep the same channels.
+        many_rows_speedup: The same at :attr:`RowTuner.probe_rows` rows that keep the same channels (below 1 when
+            the dense matmul is faster even in that case).
     """
 
     one_row: RowGemvConfig
-    many_rows: RowGemvConfig | None
+    many_rows: RowGemvConfig
     one_row_speedup: float
     many_rows_speedup: float
 
@@ -139,7 +140,7 @@ class RowTuner:
         many, many_ms = best(xm, mask, _grid(*self.grid_many_rows, k=k))
         many_speedup = time(xm, mask, None) / many_ms
         weights.clear()
-        tuning = RowTuning(one, many if many_speedup > 1.0 else None, one_speedup, many_speedup)
+        tuning = RowTuning(one, many, one_speedup, many_speedup)
         logger.info(
             "row GEMV autotune %dx%d %s: 1 row %s (%.2fx dense), %d rows %s (%.2fx dense)",
             n,

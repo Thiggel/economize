@@ -12,9 +12,10 @@ fine-tuning, and economize implements the training-free variant. The result is l
 The technique patches the MLP forward and leaves the weights untouched, so `detach()` restores the base model. The
 default backend `auto` runs Triton kernels that read only the kept rows of the up map and the kept columns of the
 down map in batch-1 decoding (see [Kernels](#kernels)). It needs CUDA, Triton and bfloat16 or float16 weights, and
-raises `ConfigError` otherwise. `backend="dense"` masks the activation in front of the dense maps, which reproduces
-the quality of CATS, saves nothing and reports itself in `model.simulations()`. On a CPU, pass
-`CatsConfig(..., backend="dense")` to run the examples of this page. `prefill` chooses which calls are sparsified,
+raises `ConfigError` when it attaches otherwise, naming every map the kernels cannot serve and why, before any
+calibration batch is read. There is no dense fallback, since dense maps with masked channels would give the outputs of
+CATS without its saving. A call of more than 16 rows runs the kernels on blocks of at most 16 rows. `prefill` chooses
+which calls are sparsified,
 as for TEAL. By default, prefill and the exact passes of speculative decoding stay dense and only decoding and
 draft steps are sparsified.
 
@@ -77,11 +78,11 @@ print(perplexity(base, windows))
 ## Kernels
 
 The default `auto` backend times the launch parameters of both kernels once per map shape and device and caches
-them for the process. A call of one row runs the tuned kernels, and calls of 2 to 16 rows run them only when the
-tuned multi-row kernel beats the dense matmul. Calls of more than 16 rows, which include prefill, CPU tensors and
-training take the dense path, which is exact and saves nothing. While the backend is attached it stores the down
-weights transposed, and `detach()` restores them. `triton` runs the same kernels with heuristic launch parameters
-for any call of up to 16 rows.
+them for the process. Every sparsified call runs the kernels, a call of more than 16 rows in blocks of 16, and a
+call under autograd backpropagates through them. Rows of different tokens keep nearly the union of their channels,
+so large blocks save little; the default `prefill="dense"` therefore runs the exact passes (prefill, verification)
+on the unchanged MLP, which sparsifies nothing and claims no saving. While the backend is attached it stores the down
+weights transposed, and `detach()` restores them. `triton` runs the same kernels with heuristic launch parameters.
 
 <!-- not run: needs a CUDA GPU -->
 ```python
@@ -93,7 +94,7 @@ On an H100 NVL at one row and half of the channels kept, the tuned row kernel ru
 Llama-3-8B-shaped MLP (14336 by 4096) at 1.72x the speed of the dense cuBLAS matrix-vector product and the
 column-skipping down map at 1.71x. The gate map stays dense, so the MLP saves about a third of its weight reads. A
 full decode step of OLMo-3-7B under a CUDA graph at position 256 takes 10.9 ms dense and 10.7 ms with CATS at 50%
-(1.02x), and the masked dense reference takes 11.6 ms.
+(1.02x), and multiplying the masked activations with the dense weights would take 11.6 ms.
 
 ## Saving and loading
 

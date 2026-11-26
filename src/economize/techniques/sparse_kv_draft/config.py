@@ -39,10 +39,9 @@ class MagicDecConfig(TechniqueConfig):
     Attributes:
         budget: KV entries one draft query reads in a full-attention layer (sinks plus window).
         sinks: Leading positions every draft query reads (StreamingLLM's attention sinks).
-        view: How a full-attention layer reads the budget (:data:`~.views.DRAFT_VIEWS`). ``"gathered"`` gathers the
-            budget's entries, so the draft attention reads ``budget`` entries per query at any context length;
-            ``"masked"`` is the numerical reference, which masks the other entries and saves their reads only on
-            economize attention.
+        view: How a full-attention layer reads the budget (:data:`~.views.DRAFT_VIEWS`). ``"gathered"`` (the one
+            built-in view) gathers the budget's entries, so the draft attention reads ``budget`` entries per query
+            at any context length.
     """
 
     technique: ClassVar[str] = "magicdec"
@@ -81,11 +80,9 @@ class TriForceConfig(TechniqueConfig):
         budget: Prompt slots one draft query reads per KV head in a full-attention layer, besides the always-kept
             tail (``budget // chunk_size`` chunks).
         chunk_size: Slots per retrieval chunk.
-        view: How a full-attention layer reads the selection (:data:`~.views.DRAFT_VIEWS`). ``"gathered"`` gathers
-            the selected chunks and the tail, so the draft attention reads ``budget`` prompt entries plus the tail
-            at any prompt length; ``"masked"`` is the numerical reference, which masks the other entries and saves
-            their reads only on economize attention (whose decode kernel skips a 64-slot key block when the mask
-            hides all of it).
+        view: How a full-attention layer reads the selection (:data:`~.views.DRAFT_VIEWS`). ``"gathered"`` (the one
+            built-in view) gathers the selected chunks and the tail, so the draft attention reads ``budget`` prompt
+            entries plus the tail at any prompt length.
     """
 
     technique: ClassVar[str] = "triforce"
@@ -110,3 +107,11 @@ class TriForceConfig(TechniqueConfig):
         # the selection step reads the query and keys of scaled_dot_product_attention (economize attention runs
         # its sdpa fallback while the tap is active); eager attention never calls it
         _check_model(self.technique, adapter, ("sdpa", "economize"))
+        rank = getattr(adapter.config, "kv_lora_rank", None)
+        if rank:
+            raise ConfigError(
+                f"{self.technique} selects prompt chunks per KV head, and the model caches one multi-head latent "
+                f"attention latent per position for all heads (kv_lora_rank={rank}), so a draft layer cannot read "
+                "each head's own chunks without reading the whole cache; use magicdec, whose window is the same for "
+                "every head"
+            )

@@ -11,14 +11,14 @@ a sparse matrix-vector kernel skips. `allocation="greedy"` runs TEAL's block-wis
 raises the sparsity of the map whose raise adds least to the layer's output error until the layer reaches the
 target. `"uniform"` gives every map the target level. The result is lossy.
 
-The technique is a set of forward pre-hooks. The weights are untouched, so `detach()` restores the base model. The
-default backend `auto` runs TEAL's sparse matrix-vector kernel in Triton, which reads only the weight columns of
-nonzero inputs, for batch-1 decoding on a CUDA GPU (see [Kernels](#kernels)). It needs CUDA, Triton and bfloat16 or
-float16 weights, and raises `ConfigError` otherwise. `backend="dense"` multiplies the zeroed input with the dense
-weight, which reproduces TEAL's quality, saves nothing and reports itself in `model.simulations()`. On a CPU, pass
-`TealConfig(..., backend="dense")` to run the examples of this page. `prefill` chooses which calls are sparsified. By
-default, prefill and the exact passes of speculative decoding stay dense and only decoding and draft steps are
-sparsified.
+The backend replaces the `forward` of every sparsified map and stores its weight transposed behind the usual `[out, in]`
+parameter, and `detach()` restores both. The default backend `auto` runs TEAL's sparse matrix-vector kernel in Triton,
+which reads only the weight columns of nonzero inputs, on a CUDA GPU (see [Kernels](#kernels)). It needs CUDA, Triton
+and bfloat16 or float16 weights, and raises `ConfigError` when it attaches otherwise, naming every map the kernel cannot
+serve and why, before any calibration batch is read. There is no dense fallback, since a dense matmul with zeroed inputs
+would give TEAL's outputs without its saving. `backend="triton"` runs the same kernel with heuristic launch parameters,
+and `backend="triton_autotune"` times them per map shape. `prefill` chooses which calls are sparsified. By default,
+prefill and the exact passes of speculative decoding stay dense and only decoding and draft steps are sparsified.
 
 ## Setup
 
@@ -77,13 +77,11 @@ print(perplexity(base, windows))
 ## Kernels
 
 The default `auto` backend stores every sparsified weight transposed and times the kernel's launch parameters once
-per map shape and device (a few seconds per shape, cached for the process). A call of one row runs the kernel with
-the tuned config. Calls of 2 to 16 rows run it only when the tuned multi-row kernel beats the dense matmul. With
-independent rows the union of their nonzero inputs covers most columns, so on an H100 these calls usually take the
-dense matmul. Calls of more than 16 rows, which include prefill, and training take the dense matmul on the
-transposed storage. That path is exact and saves nothing, and since TEAL claims its saving in decoding the
-technique still reports the saving as real. `triton` runs the same kernel with heuristic launch parameters for any
-call of up to 16 rows, and `triton_autotune` is `auto` without the eligibility check.
+per map shape and device (a few seconds per shape, cached for the process), as `triton_autotune` does; `triton` uses
+heuristic launch parameters. Every sparsified call runs the kernel, a call of more than 16 rows in blocks of 16, and
+a call under autograd backpropagates through the sparsified map. With independent rows the union of their nonzero
+inputs covers most columns, so the kernel rarely beats the dense matmul on several rows. TEAL's default policy keeps
+prefill and the exact passes on the unchanged maps for this reason, which sparsifies nothing and claims no saving.
 
 <!-- not run: needs a CUDA GPU -->
 ```python
@@ -116,9 +114,9 @@ print(perplexity(model, windows))
 TEAL sparsifies the inputs of the maps and calibrates its thresholds after the weight transforms have run. Its
 sparse Triton kernel reads dense floating-point weights, so it combines with transforms that leave the remaining maps
 dense, such as removing whole layers (`depth_prune`). Packed low-bit weights (`quant`) and 2:4 sparse weights
-(`prune`) are refused, and `economize.incompatibility("teal", "quant")` gives the reason; with `backend="dense"`
-TEAL runs as the masked reference next to them, which saves nothing. It also excludes the other activation-sparsity
-techniques (`cats`, `dejavu`) and `rotate`, which would change the inputs that the thresholds were calibrated on.
+(`prune`) are refused, and `economize.incompatibility("teal", "quant")` gives the reason. It also excludes the other
+activation-sparsity techniques (`cats`, `dejavu`) and `rotate`, which would change the inputs that the thresholds were
+calibrated on.
 Here four layers are removed with ShortGPT before TEAL is calibrated:
 
 ```python

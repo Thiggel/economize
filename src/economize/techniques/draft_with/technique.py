@@ -37,6 +37,23 @@ __all__ = ["DraftWithTechnique"]
 
 T = TypeVar("T", bound=torch.Tensor)
 
+
+def _simulated_refusal(name: str, simulation: Simulation | None) -> str | None:
+    """Why the held technique ``name`` is refused on the draft path when its configuration only simulates its
+    saving (``simulation`` is not ``None``): a draft path that ran it would report a speedup it does not have."""
+    if simulation is None:
+        return None
+    return (
+        f"{name} (on the draft path): this configuration only simulates its saving ({simulation.reason}), and a "
+        "draft path that runs a simulated path would report a speedup it does not have"
+    )
+
+
+def _listed_twice(name: str, held: str) -> str:
+    """Why the view ``name`` refuses a recipe that also applies its held technique ``held`` to the model."""
+    return f"{name} applies {held!r} to the draft path while the recipe applies it to the model; list it once"
+
+
 #: What identifies a base tensor and its contents: object, storage, layout and in-place version.
 _Fingerprint = dict[str, tuple[int, int, tuple[int, ...], int] | tuple[int, object]]
 
@@ -110,11 +127,13 @@ class DraftWithTechnique(Technique):
         """The view's own conflict with ``other`` (one drafter per recipe), else the first conflict between a held
         technique and ``other`` in either direction. A held technique acts on the draft path alone, so these rules
         are stricter than needed (two techniques of one exclusive family are refused even though only one of them
-        changes the verifier)."""
+        changes the verifier), and a technique held here and also applied to the model is refused (list it once)."""
         reason = super().conflict(config, other, other_config)
         if reason is not None or not isinstance(config, DraftWithConfig):
             return reason
         for held in config.techniques:
+            if held.technique == other.name:
+                return _listed_twice(cls.name, other.name)
             held_cls = technique_for(held)
             reason = held_cls.conflict(held, other, other_config) or other.conflict(other_config, held_cls, held)
             if reason is not None:
@@ -130,10 +149,7 @@ class DraftWithTechnique(Technique):
         held = self.held_techniques()
         for technique in held:
             if technique.name in outer:
-                raise IncompatibleTechniquesError(
-                    f"{self.name} applies {technique.name!r} to the draft path while the recipe applies it to the "
-                    "model; list it once"
-                )
+                raise IncompatibleTechniquesError(_listed_twice(self.name, technique.name))
             technique.check_compatible([*(t for t in held if t is not technique), *others])
             if technique.draft_copies is not DraftCopies.OWNED:
                 continue
@@ -150,31 +166,19 @@ class DraftWithTechnique(Technique):
         return ()
 
     @classmethod
-    def simulation_for(cls, config: TechniqueConfig | None = None) -> Simulation | None:
-        """The first simulation of a held technique: the draft path saves less latency than its numbers suggest."""
-        if not isinstance(config, DraftWithConfig):
-            return None
-        for held in config.techniques:
-            simulation = technique_for(held).simulation_for(held)
-            if simulation is not None:
-                return Simulation(Saving.LATENCY, f"runs {held.technique} on its draft path, which {simulation.reason}")
-        return None
-
-    @classmethod
     def unsupported_for(cls, config: TechniqueConfig | None = None) -> str | None:
+        """Why a held technique cannot run on the draft path: its own reason, or the simulation it would run (a
+        draft path runs only paths that realize their saving, so :meth:`attach` refuses a simulated one)."""
         if not isinstance(config, DraftWithConfig):
             return None
         for held in config.techniques:
-            reason = technique_for(held).unsupported_for(held)
+            technique = technique_for(held)
+            reason = technique.unsupported_for(held)
             if reason is not None:
                 return f"{held.technique} (on the draft path): {reason}"
-        return None
-
-    def simulation(self) -> Simulation | None:
-        for technique in self.held_techniques():
-            simulation = technique.simulation()
-            if simulation is not None:
-                return Simulation(Saving.LATENCY, f"runs {technique.name} on its draft path, which {simulation.reason}")
+            refusal = _simulated_refusal(held.technique, technique.simulation_for(held))
+            if refusal is not None:
+                return refusal
         return None
 
     def attach(self, model: nn.Module, adapter: ArchAdapter, context: AttachContext | None = None) -> None:
@@ -206,6 +210,10 @@ class DraftWithTechnique(Technique):
                     f"{self.name} changed tensors of the base model while attaching {self._names}: {changed[:5]}"
                     f"{' ...' if len(changed) > 5 else ''}; reload the base model"
                 )
+            for technique in self.held_techniques():
+                refusal = _simulated_refusal(technique.name, technique.simulation())
+                if refusal is not None:
+                    raise ConfigError(f"{self.name}: {refusal}")
             policies = [p for t in self.held_techniques() if (p := t.draft_policy()) is not None]
             if len(policies) > 1:
                 raise ConfigError(f"{self.name} can apply one layer policy to the draft path; {self._names} give "

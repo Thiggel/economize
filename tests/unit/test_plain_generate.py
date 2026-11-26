@@ -34,6 +34,6 @@ def test_the_base_generate_refuses_while_a_kv_technique_is_attached() -> None:
 def test_the_base_generate_stays_for_techniques_inside_the_forward() -> None:
     base = make_tiny_model().eval()
     calibration = torch.randint(0, VOCAB, (4, 16), generator=torch.Generator().manual_seed(1))
-    economize.apply(base, TealConfig(backend="dense"), calibration=calibration)
+    economize.apply(base, TealConfig(backend="reference"), calibration=calibration)
     assert "generate" not in vars(base)
     assert base.generate(_prompt(), max_new_tokens=4, do_sample=False).shape == (1, 12)

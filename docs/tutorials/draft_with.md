@@ -2,7 +2,7 @@
 
 <!-- technique-info: draft_with -->
 
-<!-- test-substitute: TealConfig\(sparsity=0\.5\) => TealConfig(sparsity=0.5, allocation="uniform", backend="dense") -->
+<!-- test-substitute: TealConfig\(sparsity=0\.5\) => TealConfig(sparsity=0.5, allocation="uniform", backend="reference") -->
 <!-- test-substitute: num_blocks=6 => num_blocks=2 -->
 
 Most techniques that make a forward pass cheaper change the model's outputs: activation sparsity, quantized or
@@ -175,14 +175,10 @@ print(economize.compatible(QuantConfig(), DraftWith(DepthPruneConfig())))    # T
 
 Draft steps appear in `result.cost` as events of kind `"draft"`. A held weight or hook technique runs every layer, so
 its events count the full depth, and the saving lies in the cheaper kernels of each layer. A held `depth_prune`
-counts only the layers it runs. A held technique that runs a simulated path, such as `TealConfig(backend="dense")`,
-`QuantConfig(backend="fake")` or the masked cache of `kv_evict`, saves no latency on the draft path. `DraftWith` then
-reports the simulation in `model.simulations()` and warns with `SimulatedPathWarning` when it attaches:
-
-```python
-print(model.simulations())
-print(economize.backend_support(DraftWith(KVEvictConfig(method="streaming"))))
-```
+counts only the layers it runs. A held technique whose configuration only simulates its saving (it computes the
+technique's outputs with dense kernels) would make the draft path report a speedup it does not have. `DraftWith`
+refuses such a technique with `ConfigError` when it attaches, and `economize.backend_support` gives the same reason.
+The reason a held technique does not run on a backend is passed on as well, prefixed with the technique's name.
 
 ## Saving and loading
 
@@ -223,8 +219,8 @@ Hugging Face path, and vLLM, SGLang and the exporters do not serve it.
 
 [Draft-only quantization](draft_quant.md) quantizes the modules of another drafter, such as an EAGLE-3 head, and
 [MagicDec](magicdec.md) and [TriForce](triforce.md) draft over a gathered sparse KV cache, which saves real reads.
-`DraftWith(KVEvictConfig(...))` masks the evicted entries instead and reproduces their acceptance without their
-saving.
+A held `kv_evict` configuration that only masks the evicted entries saves no reads on the draft path, and
+`DraftWith` refuses it.
 
 ## Configuration
 

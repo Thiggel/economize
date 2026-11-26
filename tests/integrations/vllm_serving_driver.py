@@ -27,12 +27,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import torch
+
+# The test-only TEAL reference backend calibrates the float32 model; vLLM serves the thresholds with its kernel.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import reference_backends  # noqa: F401
 
 PROMPTS = [
     "Question: Natalia sold clips to 48 of her friends in April, and then she sold half as many clips to her "
@@ -224,7 +229,7 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
 
     def teal(*extra: Any, **config: Any) -> Callable[[Any, Any, argparse.Namespace], Any]:
         def build(base: Any, tok: Any, args: argparse.Namespace) -> Any:
-            options = {"sparsity": 0.5, "allocation": "uniform", "backend": "dense", **config}  # calibration only
+            options = {"sparsity": 0.5, "allocation": "uniform", "backend": "reference", **config}  # calibration only
             return economize.apply(base, *extra, TealConfig(**options), calibration=_calibration(tok))
 
         return build

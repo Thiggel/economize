@@ -25,7 +25,8 @@ from ...core.calibration import (
     resolve_layers,
 )
 from .._weights.layerwise import target_linears
-from .backends import TEAL_BACKENDS, DenseBackend, Installed
+from ._reference import masking_hooks
+from .backends import TEAL_BACKENDS, Installed
 from .config import TealConfig
 from .sparsify import (
     GreedyStep,
@@ -36,6 +37,7 @@ from .sparsify import (
     track_layer_tokens,
     uniform_allocation,
 )
+from .triton_backend import is_patched, metering
 
 if TYPE_CHECKING:
     from ...arch import ArchAdapter
@@ -86,14 +88,17 @@ def _greedy_levels(
     config: TealConfig,
     unit: int,
 ) -> tuple[dict[str, float], list[GreedyStep]]:
-    """Run the greedy search of one layer against the dense outputs of :meth:`CalibrationStep.forward`."""
+    """Run the greedy search of one layer against the dense outputs of :meth:`CalibrationStep.forward`.
+
+    The candidate levels act through masking pre-hooks (:mod:`._reference`): the search compares layer outputs and
+    needs no kernel, so calibration runs on any device."""
     assert step.first_outputs is not None, "the dense forward of the layer must run first"
     count = len(step.inputs) if config.greedy_batches == 0 else min(config.greedy_batches, len(step.inputs))
     references = step.first_outputs[:count]
     thresholds = {name: torch.zeros((), device=cast(Tensor, module.weight).device) for name, module in modules.items()}
     # The reference sparsifies the second half of each calibration sequence during the search (apply_prefill).
-    installed = DenseBackend().install(modules, thresholds, "second_half")
-    installed.support += track_layer_tokens([step.layer])  # positions of every sequence, also for flattened inputs
+    handles = masking_hooks(modules, thresholds, "second_half")
+    handles += track_layer_tokens([step.layer])  # positions of every sequence, also for flattened inputs
 
     def error(levels: Mapping[str, float]) -> float:
         for name, level in levels.items():
@@ -104,7 +109,8 @@ def _greedy_levels(
     try:
         return greedy_allocation(error, sizes, config.sparsity, step=config.greedy_step, unit=unit)
     finally:
-        installed.remove()
+        for handle in handles:
+            handle.remove()
 
 
 @torch.no_grad()
@@ -179,13 +185,20 @@ class SparsityMeter:
 def measure_sparsity(adapter: ArchAdapter, config: TealConfig, run: Callable[[], object]) -> dict[str, float]:
     """Fraction of zero entries in the inputs every target map actually multiplies while ``run()`` executes.
 
-    The meters sit behind the installed TEAL hooks (forward pre-hooks run in registration order), so they see the
-    sparsified inputs. Returns per-map sparsities keyed like :func:`teal_modules` plus ``"model"``, the
-    parameter-weighted mean.
+    A map that TEAL's kernel serves reports the input it effectively multiplies (zeros where the kernel drops a
+    channel, :func:`.triton_backend.metering`); other maps are observed with a forward pre-hook. Returns per-map
+    sparsities keyed like :func:`teal_modules` plus ``"model"``, the parameter-weighted mean.
     """
     modules = teal_modules(adapter, config)
-    with observing(modules, SparsityMeter) as meters:
+    patched = {key: module for key, module in modules.items() if is_patched(module)}
+    plain = {key: module for key, module in modules.items() if key not in patched}
+    kernel_meters = {key: SparsityMeter() for key in patched}
+    with (
+        observing(plain, SparsityMeter) as meters,
+        metering({module: kernel_meters[key].update for key, module in patched.items()}),
+    ):
         run()
+    meters = {**meters, **kernel_meters}
     result = {key: meter.sparsity for key, meter in meters.items()}
     sizes = {key: cast(Tensor, module.weight).numel() for key, module in modules.items()}
     result["model"] = block_sparsity(result, sizes)

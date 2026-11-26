@@ -4,10 +4,9 @@ A :class:`SparseKVPath` is a :class:`~economize.techniques.early_exit.SelfDraftS
 ``1..L`` with the model's own weights, and every full-attention layer is replaced by a stand-in that runs the layer
 on the path's budget of cache entries. The path's :class:`~.views.DraftView` decides how: the default
 :class:`~.views.GatheredView` hands the layer only the budget's K/V entries (:meth:`SparseKVPath.budget`), so its
-attention reads a budget-sized cache on any kernel; the reference :class:`~.views.MaskedView` hides the other entries
-in the mask (:meth:`SparseKVPath.keep`). The cache is the model's own, so the draft path writes the K/V of the drafted
-positions where the next exact pass overwrites them. The exact pass never runs through the path and reads the whole
-cache, which keeps decoding lossless.
+attention reads a budget-sized cache on any kernel. The cache is the model's own, so the draft path writes the K/V of
+the drafted positions where the next exact pass overwrites them. The exact pass never runs through the path and
+reads the whole cache, which keeps decoding lossless.
 """
 
 from __future__ import annotations
@@ -102,14 +101,14 @@ class SparseKVPath(ABC):
     """A self-drafting path over all layers whose full-attention layers attend to a budget of their cache.
 
     Subclasses decide the budget, both as cache slots (:meth:`budget`, read by the gathered view) and as a mask over
-    the whole cache (:meth:`keep`, read by the masked view and wherever a layer has no budget); the two describe the
-    same entries. The path adds no parameters and runs every layer, so the cost log counts a full ``L``-layer step
-    per draft token; what it saves is the KV traffic and attention FLOPs of the full-attention layers.
+    the whole cache (:meth:`keep`, the rule in its reference form, which the tests check the slots against); the two
+    describe the same entries. The path adds no parameters and runs every layer, so the cost log counts a full
+    ``L``-layer step per draft token; what it saves is the KV traffic and attention FLOPs of the full-attention layers.
 
     Args:
         adapter: The model's adapter.
         view: Name of the :class:`~.views.DraftView` in :data:`~.views.DRAFT_VIEWS` (``"gathered"`` reads only the
-            budget, ``"masked"`` masks the rest of the cache).
+            budget).
     """
 
     #: Whether :meth:`keep` and :meth:`budget` are the same for every layer with the same mask (computed once per
@@ -138,11 +137,13 @@ class SparseKVPath(ABC):
     @abstractmethod
     def keep(self, index: int, mask: torch.Tensor, ctx: LayerContext) -> torch.Tensor | None:
         """Keys layer ``index`` may read (boolean, broadcastable to ``[B, H_q, Q, K]`` with ``K`` the last dimension
-        of ``mask``), or ``None`` to run the layer on its whole visible cache (:meth:`call_dense`)."""
+        of ``mask``), or ``None`` where the path has no budget: the budget of :meth:`budget` as a mask over the whole
+        cache, its reference form."""
 
     def budget(self, index: int, mask: torch.Tensor, ctx: LayerContext) -> DraftBudget | None:
         """The cache slots layer ``index`` reads in this step (the entries :meth:`keep` allows), or ``None`` to run
-        the layer through :meth:`keep` on its whole cache. The default has no budget."""
+        the layer on its whole cache, masked by :meth:`keep` (by :meth:`call_dense` where that is ``None``). The
+        default has no budget."""
         return None
 
     def group_size(self, index: int) -> int:
@@ -155,7 +156,8 @@ class SparseKVPath(ABC):
 
     def call_dense(self, index: int, layer: LayerCall, hidden: torch.Tensor, args: tuple[object, ...],
                    kwargs: dict[str, object], ctx: LayerContext) -> torch.Tensor:
-        """Run full-attention layer ``index`` on its whole visible cache (when :meth:`keep` returns ``None``)."""
+        """Run full-attention layer ``index`` on its whole visible cache (a step without a budget narrower than the
+        cache)."""
         return layer(hidden, *args, **kwargs)
 
     def run(self, runner: LayerRunner, embedding: torch.Tensor, ctx: LayerContext) -> torch.Tensor:

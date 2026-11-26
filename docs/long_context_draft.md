@@ -48,8 +48,8 @@ the selection step) and refuses `eager`.
 
 ## Cost
 
-Each draft layer with a view writes its new keys and values to the shared cache and then, by default
-(`view="gathered"`), attends over a copy of only its view's entries, gathered from the cache together with the
+Each draft layer with a view writes its new keys and values to the shared cache and then attends over a copy of
+only its view's entries, gathered from the cache together with the
 matching columns of the attention mask. Its attention FLOPs and the KV bytes it reads therefore scale with the
 budget and not with the context, under `sdpa`, `eager` and `economize` attention alike, and `technique.simulation()`
 returns `None`. The exact pass of every cycle reads the whole cache, which is what keeps the decoding lossless. The
@@ -61,21 +61,16 @@ they and the gathered mask are computed once per step; a tree step of `T` nodes 
 slots and a tail: the rest of the prompt after its last whole chunk, the generated positions and the slack of the
 cache up to the generation's capacity. The tail's width is about the number of new tokens plus the spread of the
 batch's prompt lengths, rounded up to a multiple of 64 slots (adding fewer than 64 or a quarter of the width) so that
-similar generations share CUDA graphs, and the selection step pays one host synchronization to fix it. TriForce falls
-back to the masked view when the chunks and the tail would be no fewer entries than the whole cache (a short prompt),
-when a row of the batch is not valid at the selection, and on a cache that shares every entry between the heads.
-DeepSeek-V2/V3's multi-head latent attention caches one latent per position for all heads, so each KV head cannot
-read its own chunks there; `simulation()` says so for such a model. MagicDec's view is the same for every head and
-gathers on these models too.
+similar generations share CUDA graphs, and the selection step pays one host synchronization to fix it.
 
-`view="masked"` keeps the earlier behaviour as the numerical reference: the layer reads the whole cache and the mask
-hides the entries outside the view. Both views attend over the same entries and draft the same tokens up to the
-summation order (`tests/unit/test_sparse_kv_draft.py` compares their drafts and their draft logits). On `sdpa` and
-`eager` the masked entries are still read, so the saving is only simulated, `technique.simulation()` names the reason
-and `apply` raises a `SimulatedPathWarning`. With `attn_implementation="economize"` the decode kernel skips every key
-block whose slots are hidden from all queries of a KV-head program, which turns the masked view's saving into real
-skipped reads as well. A key block holds up to 64 slots, so TriForce's default `chunk_size=64` aligns its chunks with
-the kernel's blocks; smaller chunks select more finely and skip less.
+A draft layer whose view would hold no fewer entries than its cache reads the whole cache, and its mask hides the
+entries outside the view: MagicDec on a context shorter than its budget, TriForce when the chunks and the tail would
+cover the cache (a short prompt) or when a row of the batch is not valid at the selection. Such a layer drafts the
+same tokens as a gathered one, reads no more than a gathered view would, and claims no saving. DeepSeek-V2/V3's multi-head latent attention
+caches one latent per position for all heads, so each KV head cannot read its own chunks there, and TriForce refuses
+such a model with a `ConfigError` when it is applied. MagicDec's view is the same for every head and gathers on these
+models too. `tests/unit/test_sparse_kv_draft.py` checks the gathered drafts and draft logits against a reference
+that reads the whole cache and masks the entries outside the view.
 
 ## Differences from the official code
 
