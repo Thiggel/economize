@@ -207,7 +207,7 @@ def _choose(search: KnapsackSearch, acceptance: dict[int, float]) -> SkipPlan:
     latency = SublayerLatency(2e-4, 0.0, 1e-4)
     states = {j: torch.zeros(1) for j in acceptance}
     choices = [{}, {2: True}, {}, {}, {}, {}]
-    return search._choose(choices, states, acceptance, dict.fromkeys(acceptance, 0.9), 9, 1e-4, latency, 10, 1, 2)
+    return search._choose(choices, states, acceptance, dict.fromkeys(acceptance, 0.9), latency, 10, 1, 2)
 
 
 def test_the_empty_skip_set_never_wins_and_unprofitable_sets_give_the_plain_plan() -> None:
@@ -224,6 +224,24 @@ def test_the_empty_skip_set_never_wins_and_unprofitable_sets_give_the_plain_plan
     assert plan.drafts and plan.mlp == {1} and not plan.attention and plan.skipped_weight == 2
     assert plan.speed > plain_speed and plan.acceptance == 0.95
     assert not _choose(search, {0: 1.0}).drafts  # nothing survived the pruning but the empty set
+
+
+def test_the_draft_cost_comes_from_the_measured_latencies_of_the_skipped_sublayers() -> None:
+    """With ``t_mlp = 1.4 t_attn`` both weights round to 1 (``K Delta`` is 17 % below ``t_target``). The modelled
+    draft step is ``t_target`` minus the latencies of the skipped sublayers: skipping one MLP of three layers
+    costs ``t_target - t_mlp``, never ``(K - 1) Delta``."""
+    skipper = SublayerSkipper(adapter_for(make_tiny_model(num_layers=3)))
+    search = KnapsackSearch(skipper, (1, 2, 3), min_similarity=-1.0, max_skip_fraction=1.0, max_draft=3)
+    t_attention, t_mlp = 1e-4, 1.4e-4
+    latency = SublayerLatency(t_mlp, 0.0, t_attention)
+    assert search.weights(latency, 10)[:2] == (1, 1)
+    t_target = 3 * (t_attention + t_mlp)
+    alpha = 0.9
+    plan = search._choose([{}, {1: True}, {}, {}, {}, {}], {0: torch.zeros(1), 1: torch.zeros(1)}, {0: 1.0, 1: alpha},
+                          {0: 1.0, 1: 0.9}, latency, 10, 1, 1)
+    t_draft = t_target - t_mlp
+    best = max(sum(alpha ** k for k in range(g + 1)) / (g * t_draft + t_target) for g in range(1, 4))
+    assert plan.mlp == {1} and not plan.attention and math.isclose(plan.speed, best)
 
 
 def test_a_model_without_a_profitable_skip_set_decodes_plainly() -> None:
