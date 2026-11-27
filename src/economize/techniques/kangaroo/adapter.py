@@ -62,6 +62,13 @@ class KangarooAdapter(nn.Module):
         """Attention output ``[B, H, S, D]`` over ``keys``/``values`` ``[B, H_kv, N, D]``: ``visible`` is a bool mask
         broadcastable to ``[B, H, S, N]``, or ``None`` for causal attention over the ``S == N`` positions."""
         repeat = self.num_heads // self.num_kv_heads
+        if repeat > 1 and visible is not None and visible.dim() == 4 and visible.shape[1:3] == (1, 1):
+            # A mask shared by all heads and queries lets the query heads of one KV head share the query axis,
+            # so the KV buffer is read in place (repeating it copies the whole buffer on every draft step).
+            batch, heads, length, dim = q.shape
+            grouped = q.reshape(batch, self.num_kv_heads, repeat * length, dim)
+            attended = F.scaled_dot_product_attention(grouped, keys, values, attn_mask=visible)
+            return attended.view(batch, heads, length, dim)
         if repeat > 1:
             keys, values = keys.repeat_interleave(repeat, 1), values.repeat_interleave(repeat, 1)
         return F.scaled_dot_product_attention(q, keys, values, attn_mask=visible, is_causal=visible is None)
