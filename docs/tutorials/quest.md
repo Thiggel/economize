@@ -92,17 +92,17 @@ window is usually shorter than the budget.
 
 ## Combining with other techniques
 
-Quest selects among the entries that remain after eviction and reads the stored entries of a KV quantizer, so it
-composes with `kv_evict`, DuoAttention, `kivi`, `kv_fp8` and `kv_fp8_fused`, and with MInference, which changes
-only the prefill. `kivi_fused` and `kv_evict_fused` attach their own packed K/V to the key tensor, which holds one
-attachment, so they are refused:
+Quest reads the stored entries of `kv_fp8` and `kv_fp8_fused`, so it composes with them, and with MInference, which
+changes only the prefill. Its page summaries index the logical slots of the dense cache, so it refuses the caches
+that store the entries elsewhere: the packed codes of `kivi` and `kivi_fused` and the compacted entries of `kv_evict`,
+`kv_evict_fused` and DuoAttention.
 
 ```python
 from economize.core.compatibility import incompatibility
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.kv_kivi_fused import FusedKIVIConfig
 
-print(economize.compatible(QuestConfig(), KVEvictConfig(method="streaming")))   # True
+print(economize.compatible(QuestConfig(), KVEvictConfig(method="streaming")))   # False
 print(incompatibility(QuestConfig(), FusedKIVIConfig()))
 ```
 

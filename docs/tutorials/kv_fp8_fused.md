@@ -79,19 +79,18 @@ base.set_attn_implementation("economize")
 
 ## Combining with other techniques
 
-`kv_fp8_fused` is a KV quantizer, so it refuses `kivi` and `kivi_fused`. It composes with masked eviction
-(`kv_evict`), Quest, MInference, weight quantization and every drafter. The compacted cache of `kv_evict_fused`
-copies the prompt entries before the quantizer rewrites them, so that pair is refused:
+`kv_fp8_fused` is a KV quantizer, so it refuses `kivi` and `kivi_fused`. It composes with Quest, MInference, weight
+quantization and every drafter. The eviction techniques (`kv_evict`, `kv_evict_fused`, `duo_attention`) store the
+covered layers in buffers of their own, so they are refused as well:
 
 ```python
 from economize.core.compatibility import incompatibility
 from economize.techniques.kv_evict import KVEvictConfig
-from economize.techniques.kv_evict_fused import FusedKVEvictConfig
 from economize.techniques.quest import QuestConfig
 
-print(economize.compatible(FusedFP8KVConfig(), KVEvictConfig(method="snapkv")))   # True
+print(economize.compatible(FusedFP8KVConfig(), KVEvictConfig(method="snapkv")))   # False
 print(economize.compatible(FusedFP8KVConfig(), QuestConfig()))                    # True
-print(incompatibility(FusedFP8KVConfig(), FusedKVEvictConfig()))
+print(incompatibility(FusedFP8KVConfig(), KVEvictConfig()))
 ```
 
 ## Serving

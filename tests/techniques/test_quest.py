@@ -21,9 +21,7 @@ from economize.attention import install
 from economize.attention.quest import QuestPages, page_bounds, quest_reference, select_pages
 from economize.errors import ConfigError, IncompatibleTechniquesError
 from economize.runtime import phase
-from economize.techniques.duo_attention import DuoAttentionConfig
-from economize.techniques.kv_evict import KVEvictConfig
-from economize.techniques.kv_quant import KIVIConfig
+from economize.techniques.kv_quant import FP8KVConfig
 from economize.techniques.quest import QuestCache, QuestConfig, quest_layers
 from helpers import VOCAB, make_family_model, make_tiny_model
 
@@ -340,20 +338,14 @@ def test_covers_full_attention_layers_that_write_their_cache() -> None:
     assert quest_layers(_config(dense_layers=0, include_sliding=True), gemma) == frozenset({0, 1, 2, 3})
 
 
-def test_combines_with_eviction_and_simulated_quantization() -> None:
-    for name in ("kv_evict", "duo_attention", "kivi", "kv_fp8"):
-        assert economize.compatible("quest", name), name
-    for name in ("kivi_fused", "kv_evict_fused"):
+def test_refuses_the_caches_that_store_fewer_slots() -> None:
+    """Quest's page summaries index the logical slots of the cache: eviction compacts them and KIVI packs them, so
+    the pairs are refused; FP8 storage keeps every slot and combines."""
+    for name in ("kv_evict", "kv_evict_fused", "duo_attention", "kivi", "kivi_fused"):
         assert not economize.compatible("quest", name), name
-    others = (
-        KVEvictConfig(recent=8, sinks=2),
-        KVEvictConfig(method="pyramidkv", heavy=8, observation_window=4, beta=4),
-        DuoAttentionConfig(pattern=((0.9, 0.1),) * 6, sparsity=0.5),
-        KIVIConfig(bits=4, group_size=16, residual_length=16),
-    )
-    for other in others:
-        model = _model(_config(token_budget=32), other)
-        assert model.decode(_prompts()[0], 30).tokens.numel() == 30
+        assert economize.incompatibility("quest", name)
+    model = _model(_config(token_budget=32), FP8KVConfig())
+    assert model.decode(_prompts()[0], 30).tokens.numel() == 30
 
 
 # ---- the kernel ----

@@ -8,14 +8,16 @@
     model.techniques["kv_evict"].cost_summary(result)  # layer applications plus KV bytes held and read
 
 The technique wraps every generation's cache, evicts only committed entries at the boundaries of exact passes, and
-masks evicted entries out of every attention call, drafts included. Positional methods store only the kept entries
-by default (``storage="compact"``, :class:`CompactWindowCache`); ``storage="masked"`` keeps the dense buffers. New
-eviction rules are registered in :data:`EVICTION_METHODS` (see :mod:`.policies`). Lossy and training-free.
+stores only the kept entries, so eviction frees memory and attention reads only what is kept, drafts included:
+positional methods keep the sinks and a ring of recent entries (:class:`CompactWindowCache`), score-based methods a
+pool of the kept entries per KV head (:class:`CompactEvictionCache`). New eviction rules are registered in
+:data:`EVICTION_METHODS` (see :mod:`.policies`). Lossy and training-free.
 """
 
 from __future__ import annotations
 
 from .compact import CompactWindowCache
+from .compact_scored import CompactEvictionCache
 from .policies import (
     EVICTION_METHODS,
     EvictionMethod,
@@ -38,6 +40,7 @@ __all__ = [
     "POOLINGS",
     "AttentionSink",
     "AttentionTap",
+    "CompactEvictionCache",
     "CompactWindowCache",
     "EvictionCache",
     "EvictionMethod",

@@ -221,6 +221,11 @@ class JumpTechnique(Float32Parameters, Technique):
             overrides = {int(layer): InModelDtype(block, self.adapter.dtype) for layer, block in self.blocks.items()}
         return {**overrides, **self._draft_layers}
 
+    @classmethod
+    def copies_layers_for(cls, config: TechniqueConfig | None = None) -> bool:
+        """``adaptation="full"`` runs trainable copies of layers ``m+1..r`` (:meth:`layer_copies`)."""
+        return isinstance(config, JumpConfig) and config.adaptation == "full"
+
     def layer_copies(self) -> dict[int, nn.Module]:
         """The trainable copies of layers ``m+1..r`` (``adaptation="full"``); they write the base model's cache."""
         return {} if self.blocks is None else {int(layer): block for layer, block in self.blocks.items()}

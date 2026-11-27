@@ -146,12 +146,11 @@ objective) and has nothing to do with `layer_skip`.
 
 `DraftWith(config, ...)` drafts with the model under other techniques and verifies with the model as it is. Each
 held technique runs on the draft path only: TEAL hooks shallow copies of the decoder layers, quantization, pruning
-and low-rank factorization transform deep copies, `depth_prune` skips its layers on draft steps, and `kv_evict`
-masks the evicted entries of the cache that draft steps read. With `DepthPruneConfig(layers=S)` the drafter decodes
-the tokens of `LayerSkipConfig(skip_layers=S)` with the same cost log. The other held techniques correspond to
-QSpec [@zhao2025qspec] (quantized drafting, there with W4A4 against W4A16) and to MagicDec's StreamingLLM
-drafter [@sadhukhan2025magicdec], which reads a gathered cache where `draft_with` masks the full one, so the
-acceptance is that of MagicDec and the saving is not. A technique joins the views by declaring `draft_copies`
+and low-rank factorization transform deep copies, and `depth_prune` skips its layers on draft steps. With
+`DepthPruneConfig(layers=S)` the drafter decodes the tokens of `LayerSkipConfig(skip_layers=S)` with the same cost
+log. Held quantization corresponds to QSpec [@zhao2025qspec] (quantized drafting, there with W4A4 against W4A16).
+KV eviction is refused on the draft path, since it stores only the kept entries while the verifying passes read every
+entry; MagicDec's StreamingLLM drafter [@sadhukhan2025magicdec] is the `magicdec` technique. A technique joins the views by declaring `draft_copies`
 (see [Writing a technique](writing_a_technique.md)); drafters and techniques without a draft path are refused.
 The tutorial [Draft views](tutorials/draft_with.md) compares lossy use of a technique with its use in a draft view.
 

@@ -62,7 +62,7 @@ class KVCacheTechnique(Technique, ABC):
         :class:`~.wrapper.RowStats`) and ``kv_bytes_allocated_batch``, the measured bytes the cache held for the whole
         batch (:attr:`~.wrapper.KVStats.allocated_bytes`). ``kv_bytes_simulated`` is 1.0 when the path keeps the
         dense buffers (:meth:`simulation` names ``KV_MEMORY``), so ``kv_bytes`` is a model of a saving it does not
-        realize."""
+        realize; no built-in KV-cache technique keeps them on the transformers path."""
         simulation = self.simulation()
         simulated = simulation is not None and bool(simulation.savings & Saving.KV_MEMORY)
         return {

@@ -87,11 +87,11 @@ A technique declares how it runs on a draft path in its class attribute `draft_c
 | `prune` | pruned weights (Wanda, SparseGPT, magnitude) | deep copies, pruned | the pruned weights |
 | `lowrank` | factorized weights | deep copies, factorized | the factors |
 | `depth_prune` | the model minus the removed layers | the model's layers | none |
-| `kv_evict` | a cache with evicted entries masked | shallow copies with masking hooks | none |
 
 A copied tensor that the transform leaves equal to the model's tensor (norms, biases, maps outside `targets`) is shared
 with the model again after attach, so the added memory is that of the rewritten weights. A drafter cannot be held,
-and neither can a technique without a draft path, such as the KV-cache quantizers. Both raise `ConfigError`:
+and neither can a technique without a draft path, such as the KV-cache quantizers and `kv_evict`, which stores only
+the kept entries while the verifying passes read every entry. Both raise `ConfigError`:
 
 ```python
 from economize.techniques.kv_quant import KIVIConfig
@@ -109,20 +109,15 @@ order of a recipe (weight transforms first, then hooks, then KV-cache techniques
 the same rules between them as between techniques applied to a model:
 
 ```python
-from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.quant import QuantConfig
 
 model.detach()
-view = DraftWith(TealConfig(sparsity=0.5), QuantConfig(format="int4", group_size=128),
-                 KVEvictConfig(method="streaming", sinks=4, recent=256))
+view = DraftWith(TealConfig(sparsity=0.5), QuantConfig(format="int4", group_size=128))
 model = economize.apply(base, view, calibration=calibration[:8, :256],
                         decoding=economize.DecodeConfig(cycle_length=4))
 print(model.techniques["draft_with"].held_techniques())   # in attach order
 print(model.decode(ids[0], 64).mean_accepted)
 ```
-
-A held KV-cache technique matters once the cache holds more entries than its budget. The exact passes always attend
-to the full cache, so the masked entries cost the draft steps nothing but their attention.
 
 ## Layer skipping as a draft view
 
@@ -176,12 +171,12 @@ print(economize.compatible(QuantConfig(), DraftWith(DepthPruneConfig())))    # T
 Draft steps appear in `result.cost` as events of kind `"draft"`. A held weight or hook technique runs every layer, so
 its events count the full depth, and the saving lies in the cheaper kernels of each layer. A held `depth_prune`
 counts only the layers it runs. A held technique that runs a simulated path, such as `TealConfig(backend="dense")`,
-`QuantConfig(backend="fake")` or the masked cache of `kv_evict`, saves no latency on the draft path. `DraftWith` then
-reports the simulation in `model.simulations()` and warns with `SimulatedPathWarning` when it attaches:
+or `QuantConfig(backend="fake")`, saves no latency on the draft path. `DraftWith` then reports the simulation in
+`model.simulations()` and warns with `SimulatedPathWarning` when it attaches:
 
 ```python
 print(model.simulations())
-print(economize.backend_support(DraftWith(KVEvictConfig(method="streaming"))))
+print(economize.backend_support(DraftWith(QuantConfig(format="int4", group_size=32, backend="fake"))))
 ```
 
 ## Saving and loading
@@ -223,8 +218,6 @@ Hugging Face path, and vLLM, SGLang and the exporters do not serve it.
 
 [Draft-only quantization](draft_quant.md) quantizes the modules of another drafter, such as an EAGLE-3 head, and
 [MagicDec](magicdec.md) and [TriForce](triforce.md) draft over a gathered sparse KV cache, which saves real reads.
-`DraftWith(KVEvictConfig(...))` masks the evicted entries instead and reproduces their acceptance without their
-saving.
 
 ## Configuration
 

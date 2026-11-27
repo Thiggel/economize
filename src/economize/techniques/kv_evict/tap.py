@@ -12,7 +12,7 @@ The mode is an :class:`~economize.attention.AttentionObserver`: under the ``"eco
 :meth:`AttentionTap.observe_attention`, so a long prompt never runs on ``sdpa`` because of the tap.
 
 The mode is active only while an exact pass of a score-based eviction method runs; it intercepts every torch
-function call in that window, which makes those passes slower. economize simulates eviction, so this is accepted.
+function call in that window, which makes those passes slower.
 """
 
 from __future__ import annotations

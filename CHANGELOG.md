@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Score-based eviction on transformers (`kv_evict` with h2o, snapkv, pyramidkv or h2o_prefill) stores only the kept
+  entries: `CompactEvictionCache` holds per-KV-head pools that are compacted when a pass does not fit and shrunk to
+  the kept size plus headroom (`headroom`, default 256) once at most half of a pool is used. Streaming keeps its
+  sink-and-ring `CompactWindowCache`. The scored pools are eager (no CUDA graphs).
+- `kv_evict_fused` frees the evicted prompt entries: its `FusedEvictionCache` is the compact pool cache, and the
+  dense cache beside the compact buffers is gone. It decodes eagerly, so it lost its CUDA graphs.
+- `duo_attention` stores its streaming heads per head with the sink and recent window only (`DuoAttentionCache`);
+  retrieval heads keep the full cache. Layers that mix both kinds attend over a transient dense copy of the layer.
+- `kivi_fused` keeps only the packed codes, like `kivi`, and no dense buffer.
+- Eviction and the KV quantizers refuse each other ("both store the cache's layers in buffers they own"). Eviction
+  is refused with Quest, with magicdec and triforce, on the draft path of `DraftWith`, with attention other than
+  sdpa, eager or economize, and with techniques that copy layers; KIVI refuses eviction, Quest and layer copies.
+- New hook `Technique.copies_layers_for(config)`: True when a technique runs trainable copies of decoder layers
+  (jump, dmtd and early_exit with `adaptation="full"`), which the cache-owning KV techniques refuse.
+
+### Removed
+
+- `KVEvictConfig(storage="masked")`: eviction always frees the evicted entries (`storage="compact"` is the only
+  registered storage). A policy that cannot be compacted is refused with a reason.
+- `KIVIConfig(storage="simulated")` and the dense simulation in `kv_quant/kivi.py`: `"packed"` is the only storage.
+  The numerical reference of the removed paths lives in `tests/kv_reference.py`, and the tests compare the real
+  caches against it.
+
 ## 0.7.1 (2026-11-25)
 
 ### Fixed

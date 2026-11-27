@@ -1,7 +1,7 @@
 """Physical storage for positional eviction: the sinks and a ring of recent entries per covered layer.
 
-:class:`CompactWindowCache` decodes exactly as the masked :class:`~.technique.WindowEvictionCache` (the same cuts,
-the same visible entries for every real query), but the K/V of every covered layer live in buffers of
+:class:`CompactWindowCache` applies the cuts of :class:`~.technique.WindowEvictionCache`: every real query sees the
+entries a dense cache would show it without the evicted range. The K/V of every covered layer live in buffers of
 ``P = sinks + ring + 1`` slots that the wrapper owns, so the inner cache never allocates them and evicted entries
 free their memory. Logical slot ``s`` (the position) is stored at physical slot
 
@@ -65,8 +65,8 @@ class CompactWindowCache(WindowEvictionCache):
     addresses, and a new generation refills them in place.
 
     Raises:
-        ConfigError: A pass, a rollback or a chunk needs entries the ring no longer holds (raise ``headroom``,
-            or use ``storage="masked"``), a covered layer gets no dense mask, or a recorded pass is longer than
+        ConfigError: A pass, a rollback or a chunk needs entries the ring no longer holds (raise ``headroom``),
+            a covered layer gets no dense mask, or a recorded pass is longer than
             the headroom.
     """
 
@@ -132,43 +132,47 @@ class CompactWindowCache(WindowEvictionCache):
     def attention_mask(self, layer_idx: int, mask: torch.Tensor | None) -> torch.Tensor | None:
         """The mask of the keys :meth:`update` returns for cache layer ``layer_idx``: ``mask`` (over the logical
         slots) gathered at the logical slot of every returned key, without the evicted range. Layers the cache
-        does not own keep the masked reference's behaviour."""
+        does not own keep ``mask``."""
         if not self._owns(layer_idx):
-            return super().attention_mask(layer_idx, mask)
+            return mask
+        kind, labels = self._plan(layer_idx, mask)
+        if kind == _FRESH:
+            if not isinstance(mask, torch.Tensor):  # causal (None) or structured: the new keys alone, in order
+                return mask
+            span = self._span(self._query_slots())
+            if span is not None:  # the usual prompt pass: a view of the mask instead of a [B, h, Q, Q] copy
+                return mask[..., span[0] : span[1]]
+        assert isinstance(mask, torch.Tensor)
+        return self._visible(mask, labels)
+
+    def _plan(self, layer_idx: int, mask: torch.Tensor | None) -> tuple[str, torch.Tensor]:
+        """Choose the path of the pass's write of cache layer ``layer_idx`` and the logical slots ``[B', K]`` of the
+        keys it returns (``-1``: no entry); :meth:`update` takes them up."""
         if layer_idx not in self._written:
             if _capturing(mask) if isinstance(mask, torch.Tensor) else False:
                 raise ConfigError("a CUDA graph cannot record the first write of a compact eviction cache layer")
             slots = self._query_slots()
-            labels = torch.where(slots != self.trash_slot, slots, torch.full_like(slots, -1))
-            self._route[layer_idx] = (_FRESH, labels)
-            if not isinstance(mask, torch.Tensor):  # causal (None) or structured: the new keys alone, in order
-                return mask
-            span = self._span(slots)
-            if span is not None:  # the usual prompt pass: a view of the mask instead of a [B, h, Q, Q] copy
-                return mask[..., span[0] : span[1]]
-            return self._visible(mask, labels)
-        if not isinstance(mask, torch.Tensor):
+            route = (_FRESH, torch.where(slots != self.trash_slot, slots, torch.full_like(slots, -1)))
+        elif not isinstance(mask, torch.Tensor):
             raise ConfigError("compact KV eviction needs dense attention masks after the prompt pass")
-        slots = self._query_slots().to(mask.device)
-        held = self._store.held[layer_idx]
-        rows = self._rows_on(held.device)
-        held = held if rows is None else held.index_select(0, rows)
-        if slots.shape[1] <= self.headroom:
+        else:
+            slots = self._query_slots().to(mask.device)
+            held = self._owned_held(layer_idx)
             real = slots != self.trash_slot
-            labels = held.clone().scatter_(1, self.phys(slots), torch.where(real, slots, torch.full_like(slots, -1)))
-            self._route[layer_idx] = (_NARROW, labels)
-            return self._visible(mask, labels)
-        if _capturing(mask):
-            raise ConfigError(
-                f"a recorded pass of {slots.shape[1]} queries exceeds the compact eviction cache's headroom "
-                f"({self.headroom}): increase headroom or use storage='masked'"
-            )
-        real = slots != self.trash_slot
-        first = torch.where(real, slots, torch.full_like(slots, self.num_slots)).amin(1, keepdim=True)
-        owned = torch.where((held >= 0) & (held < first), held, torch.full_like(held, -1))
-        labels = torch.cat([owned, torch.where(real, slots, torch.full_like(slots, -1))], dim=1)
-        self._route[layer_idx] = (_WIDE, labels)
-        return self._visible(mask, labels)
+            new = torch.where(real, slots, torch.full_like(slots, -1))
+            if slots.shape[1] <= self.headroom:
+                route = (_NARROW, held.clone().scatter_(1, self.phys(slots), new))
+            elif _capturing(mask):
+                raise ConfigError(
+                    f"a recorded pass of {slots.shape[1]} queries exceeds the compact eviction cache's headroom "
+                    f"({self.headroom}): increase headroom"
+                )
+            else:
+                first = torch.where(real, slots, torch.full_like(slots, self.num_slots)).amin(1, keepdim=True)
+                owned = torch.where((held >= 0) & (held < first), held, torch.full_like(held, -1))
+                route = (_WIDE, torch.cat([owned, new], dim=1))
+        self._route[layer_idx] = route
+        return route
 
     def _span(self, slots: torch.Tensor) -> tuple[int, int] | None:
         """``(start, end)`` when every active row writes the same consecutive real slots and no row has evicted
@@ -182,19 +186,23 @@ class CompactWindowCache(WindowEvictionCache):
             return None
         return start, start + slots.shape[1]
 
-    def _visible(self, mask: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    def _visible(self, mask: torch.Tensor, labels: torch.Tensor, heads: torch.Tensor | None = None) -> torch.Tensor:
         """``mask`` ``[B' or 1, h, Q, slots]`` at the keys with logical slots ``labels`` ``[B', K]`` (``-1``: no
-        entry), without the evicted range. Padding queries always see key 0 (an empty row would produce NaN); their
-        outputs only feed the K/V of the trash slot. Allocates the gathered mask and nothing else of its size."""
+        entry), without the evicted range (only in the query heads ``heads`` ``[1, H_q, 1, 1]`` selects, when
+        given). Padding queries always see key 0 (an empty row would produce NaN); their outputs only feed the K/V
+        of the trash slot. Allocates the gathered mask and nothing else of its size."""
         labels = labels.to(mask.device)
+        if heads is not None:
+            mask = mask.expand(-1, heads.shape[1], -1, -1)
         batch, keys = labels.shape
-        heads, queries = mask.shape[1], mask.shape[2]
+        count, queries = mask.shape[1], mask.shape[2]
         index = torch.where(labels >= 0, labels, torch.full_like(labels, self.trash_slot))
-        index = index[:, None, None, :].expand(batch, heads, queries, keys)
+        index = index[:, None, None, :].expand(batch, count, queries, keys)
         gathered = mask.expand(batch, -1, -1, -1).gather(-1, index)
         cut = self._cut(mask.device)
         padding = (self._query_slots(batch).to(mask.device) == self.trash_slot)[:, None, :, None]
-        hidden = ((labels < 0) | ((labels >= self.sinks) & (labels < cut[:, None])))[:, None, None, :]
+        evicted = ((labels >= self.sinks) & (labels < cut[:, None]))[:, None, None, :]
+        hidden = (labels < 0)[:, None, None, :] | (evicted if heads is None else evicted & heads)
         if mask.dtype == torch.bool:
             gathered &= ~hidden
             gathered[..., :1] |= padding
@@ -230,11 +238,15 @@ class CompactWindowCache(WindowEvictionCache):
         if not self._owns(layer_idx):
             super().write(layer_idx, key_states, value_states)
             return
+        self._store_write(layer_idx, key_states, value_states)
+
+    def _store_write(self, layer_idx: int, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        """Write a pass into the owned buffers without attending (into the ring if it fits the headroom)."""
         slots = self._query_slots()
         if layer_idx in self._written and slots.shape[1] <= self.headroom:
             held = self._owned_held(layer_idx)
-            real = slots.to(held.device) != self.trash_slot
             slots = slots.to(held.device)
+            real = slots != self.trash_slot
             labels = held.clone().scatter_(1, self.phys(slots), torch.where(real, slots, torch.full_like(slots, -1)))
             self._ring_write(layer_idx, key_states, value_states, labels)
         else:
@@ -249,13 +261,14 @@ class CompactWindowCache(WindowEvictionCache):
             raise KeyError(f"layer {layer_idx} has not written to the cache yet")
         keys, values = self._owned(layer_idx)
         held = self._owned_held(layer_idx)
-        index = torch.where(held >= 0, held, torch.full_like(held, self.trash_slot))
-        out = []
-        for buffer in (keys, values):
-            dense = buffer.new_zeros(buffer.shape[0], buffer.shape[1], self.num_slots, buffer.shape[3])
-            dense.scatter_(2, index[:, None, :, None].expand_as(buffer), buffer)
-            out.append(dense)
-        return out[0], out[1]
+        return self._spread(keys, held), self._spread(values, held)
+
+    def _spread(self, buffer: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        """``buffer`` ``[B', H, K, D]`` laid out over the logical slots ``[B', H, slots, D]`` at ``labels``
+        ``[B', K]`` (zeros where no key lands; keys labelled ``-1`` land in the trash slot)."""
+        index = torch.where(labels >= 0, labels, torch.full_like(labels, self.trash_slot)).to(buffer.device)
+        dense = buffer.new_zeros(buffer.shape[0], buffer.shape[1], self.num_slots, buffer.shape[3])
+        return dense.scatter_(2, index[:, None, :, None].expand_as(buffer), buffer)
 
     def _owned(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         keys, values = self._store.keys[layer_idx], self._store.values[layer_idx]
@@ -358,7 +371,7 @@ class CompactWindowCache(WindowEvictionCache):
                 raise ConfigError(
                     f"row {row} needs entries from slot {max(cut, self.sinks)} on, but the compact eviction cache "
                     f"kept only those from slot {kept} on: a rollback or a chunk is longer than the headroom "
-                    f"({self.headroom}); increase headroom, use storage='masked' or an unchunked prefill"
+                    f"({self.headroom}); increase headroom or use an unchunked prefill"
                 )
 
     def _check_overflow(self) -> None:
@@ -375,7 +388,7 @@ class CompactWindowCache(WindowEvictionCache):
             raise ConfigError(
                 "a pass overwrote entries of the compact eviction cache that attention still needed: a chunked "
                 f"prompt is longer than the ring ({self.ring_size} = recent + headroom) or the uncommitted tokens of a "
-                f"cycle exceed the headroom ({self.headroom}); increase headroom or use storage='masked'"
+                f"cycle exceed the headroom ({self.headroom}); increase headroom"
             )
 
     # ---- layout changes -----------------------------------------------------------------------------------------

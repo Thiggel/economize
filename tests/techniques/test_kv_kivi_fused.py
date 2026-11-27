@@ -1,8 +1,10 @@
-"""``kivi_fused``: the KIVI cache whose packed codes the ``"economize"`` attention kernel reads.
+"""``kivi_fused``: the packed KIVI cache whose codes the ``"economize"`` attention kernel reads.
 
-The oracle is ``kivi`` with the same settings. The dense buffers of both caches hold the same dequantized values,
-so on CPU (every pass falls back to ``sdpa``) the tokens are equal, and on a GPU (``-m gpu``) the packed kernel
-reproduces the dense kernel bit for bit, which the tests check on the tokens and on the path log.
+The oracles are ``kivi`` with the same settings and the in-place reference of the tests (:mod:`kv_reference`). The
+cache holds only codes, fp16 scales and zero points and a short full-precision ring; the tests measure its bytes. On
+CPU every pass dequantizes the codes into a transient dense copy, so the tokens equal those of ``kivi``; on a GPU
+(``-m gpu``) the packed kernel reproduces the dense kernel bit for bit, which the tests check on the tokens and on
+the path log.
 """
 
 from __future__ import annotations
@@ -14,9 +16,11 @@ import economize
 from economize import DecodeConfig, JumpConfig
 from economize.attention import install, kernel_usage
 from economize.errors import IncompatibleTechniquesError
-from economize.techniques.kv_kivi_fused import FusedKIVICache, FusedKIVIConfig
-from economize.techniques.kv_quant import FP8KVConfig, KIVIConfig
+from economize.runtime import phase
+from economize.techniques.kv_kivi_fused import FusedKIVIConfig
+from economize.techniques.kv_quant import FP8KVConfig, KIVIConfig, PackedKIVICache
 from helpers import VOCAB, make_tiny_model, perturb
+from kv_reference import use_reference_kivi
 
 # The tiny model has head dim 16: groups of 8 tokens / channels and a residual of 8 tokens quantize most of a
 # 16-token generation after prompts of 5 to 13 tokens.
@@ -61,64 +65,54 @@ def test_cpu_fallback_decodes_like_kivi(bits: int) -> None:
     assert _greedy("economize", FusedKIVIConfig(bits=bits, **SETTINGS), "cpu", decoding) == expected
 
 
+def _logits(model: economize.EfficientModel, name: str, seq: torch.Tensor, slots: int = 64):
+    """Teacher-forced logits of ``seq`` (a prompt of 8 tokens, then one token per pass) through a new cache of the
+    technique ``name``, and that cache."""
+    runner = model.runner
+    cache = model.techniques[name].wrap_cache(runner.new_cache(slots))
+    with phase("prefill"):
+        context = runner.context(cache, torch.arange(8)[None], trusted=True)
+        out = [runner.logits(runner.forward(seq[:, :8], context).final)[0]]
+    for t in range(8, seq.shape[1]):
+        with phase("decode"):
+            ctx = runner.context(cache, torch.tensor([[t]]), trusted=True)
+            out.append(runner.logits(runner.forward(seq[:, t : t + 1], ctx).final)[0])
+    return torch.cat(out).float(), cache
+
+
 @torch.no_grad()
-def test_packed_codes_match_the_dense_buffers() -> None:
-    """The stored codes dequantize to exactly the values the cache keeps in its dense buffers."""
-    from economize.attention.kivi import dequantize
-
+def test_the_cache_holds_only_codes_scales_and_the_ring() -> None:
+    """No dense buffer exists behind the codes: the inner cache allocates nothing for a covered layer, and the bytes
+    the cache holds are a fraction of the dense cache's."""
     install()
-    model = economize.apply(make_tiny_model("economize"), FusedKIVIConfig(bits=2, **SETTINGS))
-    seen: list[FusedKIVICache] = []
-    original = FusedKIVICache.pass_begin
-
-    def spy(self, frontier):
-        seen.append(self)
-        return original(self, frontier)
-
-    FusedKIVICache.pass_begin = spy  # type: ignore[method-assign]
-    try:
-        model.decode(_prompts("cpu")[0], 16)
-    finally:
-        FusedKIVICache.pass_begin = original  # type: ignore[method-assign]
-    cache = seen[-1]
-    assert cache.keys_quantized[0] > 0 and cache.values_quantized[0] > 0
-    for layer, store in cache._stores.items():
-        keys, values = cache.inner.read(layer)
-        kq, vq = cache.keys_quantized[0], cache.values_quantized[0]
-        k = dequantize(store.key_codes, store.key_scale, store.key_zero, 2, "key", 8, keys.dtype)
-        v = dequantize(store.value_codes, store.value_scale, store.value_zero, 2, "value", store.value_group,
-                       values.dtype)
-        assert torch.equal(k[:, :, :kq], keys[:, :, :kq])
-        assert torch.equal(v[:, :, :vq], values[:, :, :vq])
+    slots, residual, headroom = 1024, 8, 8
+    model = economize.apply(
+        make_tiny_model("economize").to(torch.bfloat16),
+        FusedKIVIConfig(bits=2, group_size=8, residual_length=residual, headroom=headroom),
+    )
+    seq = torch.randint(3, VOCAB, (1, 40), generator=torch.Generator().manual_seed(3))
+    _, cache = _logits(model, "kivi_fused", seq, slots)
+    assert isinstance(cache, PackedKIVICache) and cache.reads_packed
+    assert cache.inner.keys == {} and cache.inner.values == {}
+    dense = 6 * 2 * 2 * cache.num_slots * 16 * 2  # 6 layers, K and V, 2 KV heads of width 16, bf16
+    # 2-bit codes are 1/8 of bf16, the fp16 scale and zero point of every group of 8 add 1/4, the ring a little
+    assert cache.allocated_bytes() < (2 / 16 + 2 / 8 + 0.02) * dense
     model.detach()
 
 
 @torch.no_grad()
-def test_device_counts_live_on_the_device_that_reads_them() -> None:
-    """A model split over several GPUs reads the counts on the GPU of each layer, and every copy stays in sync."""
+def test_decodes_like_the_in_place_reference() -> None:
+    """The logits equal those of KIVI quantized in place in dense buffers (the reference of the tests)."""
     install()
-    model = economize.apply(make_tiny_model("economize"), FusedKIVIConfig(bits=2, **SETTINGS))
-    seen: list[FusedKIVICache] = []
-    original = FusedKIVICache.pass_begin
-
-    def spy(self, frontier):
-        seen.append(self)
-        return original(self, frontier)
-
-    FusedKIVICache.pass_begin = spy  # type: ignore[method-assign]
-    try:
-        model.decode(_prompts("cpu")[0], 16)
-    finally:
-        FusedKIVICache.pass_begin = original  # type: ignore[method-assign]
-    cache = seen[-1]
-    cpu = cache._device_counts(torch.device("cpu"))
-    other = cache._device_counts(torch.device("meta"))
-    assert cpu[0].device.type == "cpu" and other[0].device.type == "meta"
-    assert cache._device_counts(torch.device("cpu")) is cpu
-    cache.keys_quantized[0] += 8
-    cache._sync_counts()
-    assert cpu[0].tolist() == cache.keys_quantized
-    model.detach()
+    seq = torch.randint(3, VOCAB, (1, 40), generator=torch.Generator().manual_seed(4))
+    fused = economize.apply(make_tiny_model("economize"), FusedKIVIConfig(bits=2, headroom=8, **SETTINGS))
+    got, _ = _logits(fused, "kivi_fused", seq)
+    fused.detach()
+    reference = economize.apply(make_tiny_model("sdpa"), KIVIConfig(bits=2, **SETTINGS))
+    use_reference_kivi(reference)
+    want, _ = _logits(reference, "kivi", seq)
+    reference.detach()
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=0)
 
 
 @pytest.mark.gpu

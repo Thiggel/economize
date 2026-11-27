@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from torch import nn
 
-from ...core.metadata import Family, KernelChoice, Saving, Simulation, TechniqueInfo
+from ...core.metadata import Exclusion, Family, KernelChoice, Saving, Simulation, TechniqueInfo
 from ...core.technique import AttachContext, Capability, Technique, register_technique
 from .config import MagicDecConfig, TriForceConfig
 from .path import SparseKVPath, sparse_layers, streaming_budget, streaming_keep
@@ -47,8 +47,16 @@ class _SparseDraftTechnique(Technique):
     kernel skips the key blocks the mask hides.
     """
 
-    info = TechniqueInfo(family=Family.DRAFTING, saves=Saving.LATENCY, lossless=True,
-                         kernel=KernelChoice("view", DRAFT_VIEWS))
+    info = TechniqueInfo(
+        family=Family.DRAFTING,
+        saves=Saving.LATENCY,
+        lossless=True,
+        kernel=KernelChoice("view", DRAFT_VIEWS),
+        excludes=(
+            Exclusion(Family.KV_EVICTION, "the draft view selects cache entries by their position in the full "
+                      "cache, and eviction stores only the kept entries"),
+        ),
+    )
     capabilities = Capability.DRAFTER
     config: MagicDecConfig | TriForceConfig
 

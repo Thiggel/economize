@@ -13,9 +13,7 @@ economize stores the quantized entries as packed codes (`bits / 8` bytes per ele
 point per group, and the recent entries in a short full-precision ring of `residual_length + headroom` slots. No
 dense buffer stays allocated for the quantized layers, so with bf16 entries the cache holds about
 `bits / 16 + 2 / group_size` of the plain cache's bytes. The economize attention kernel reads the codes directly;
-`sdpa` and `eager` read a dense copy of one layer at a time. `KIVIConfig(storage="simulated")` instead writes the
-dequantized values back into dense buffers: the same tokens with the full memory, which is what the technique uses
-next to another KV technique.
+`sdpa` and `eager` read a dense copy of one layer at a time.
 
 ## Setup
 
@@ -89,25 +87,16 @@ output with KIVI depends on the cycle length and on the acceptance. At `cycle_le
 
 ## Combining with other techniques
 
-KIVI is the model's one KV quantizer, so it refuses `kv_fp8`. It composes with an eviction policy, which then
-quantizes only the entries it keeps, and with every drafter. Next to an eviction policy KIVI uses the simulated
-storage, since both techniques wrap the same dense cache:
+KIVI is the model's one KV quantizer, so it refuses `kv_fp8`. It also refuses the eviction techniques (`kv_evict`,
+`kv_evict_fused`, `duo_attention`), since KIVI and eviction both store the covered layers in buffers they own and
+neither can store the other's entries. It composes with every drafter.
 
-<!-- test-substitute: heavy=1024 => heavy=96 -->
 ```python
 from economize.techniques.kv_evict import KVEvictConfig
 
-print(economize.compatible(KIVIConfig(), KVEvictConfig(method="snapkv")))   # True
-
-model = economize.apply(base, KIVIConfig(bits=4), KVEvictConfig(method="snapkv", heavy=1024))
-result = model.decode(prompt[0], 64)
-for name in ("kivi", "kv_evict"):
-    print(name, model.techniques[name].cost_summary(result)["kv_compression"])
-model.detach()
+print(economize.compatible(KIVIConfig(), KVEvictConfig(method="snapkv")))   # False
+print(economize.incompatibility("kivi", "kv_evict"))
 ```
-
-Each technique counts its own saving against the full cache, so the combined cache is smaller than the full one by
-about the product of the two compressions.
 
 ## Serving
 

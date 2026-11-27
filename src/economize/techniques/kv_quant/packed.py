@@ -23,7 +23,7 @@ Three paths read a covered layer:
 * a prompt pass longer than ``headroom`` builds that dense copy with the prompt written into it, packs what KIVI
   quantizes at the end of the prompt straight from it, and keeps only the last ``ring`` entries in the ring.
 
-Dequantized values equal those of the simulated storage bit for bit, so both storages decode the same tokens.
+Dequantized values equal those of KIVI's quantize-dequantize reference (``fake_quantize``) bit for bit.
 """
 
 from __future__ import annotations
@@ -78,8 +78,8 @@ class PackedKIVICache(KIVICache):
         reads_packed: Whether the model's attention implementation reads the ``"kivi"`` packed format.
 
     Raises:
-        ConfigError: A cycle writes past the ring (raise ``headroom`` or use ``storage="simulated"``), or a scale or
-            zero point overflows fp16 (use ``storage="simulated"``).
+        ConfigError: A head dimension does not pack into whole bytes, a cycle writes past the ring (raise
+            ``headroom``), or a scale or zero point overflows fp16 (KIVI does not run on such a cache).
     """
 
     def __init__(
@@ -128,7 +128,7 @@ class PackedKIVICache(KIVICache):
         for name, d in (("key", dim), ("value", dim_v)):
             if d % per_byte:
                 raise ConfigError(
-                    f"{name} head dim {d} does not pack into whole bytes at {bits} bits; use storage='simulated'"
+                    f"{name} head dim {d} does not pack into whole bytes at {bits} bits; choose bits that divide it"
                 )
         group = value_group(dim_v, g)
         device = keys.device
@@ -179,11 +179,12 @@ class PackedKIVICache(KIVICache):
         if ring:
             raise ConfigError(
                 f"a cycle wrote more than the packed KIVI ring holds ({self.residual_ring} slots = residual_length "
-                "+ headroom) and overwrote entries not quantized yet: increase headroom or use storage='simulated'"
+                "+ headroom) and overwrote entries not quantized yet: increase headroom"
             )
         if overflow:
             raise ConfigError(
-                "a KIVI scale or zero point exceeds the fp16 range of the packed storage; use storage='simulated'"
+                "a KIVI scale or zero point exceeds the fp16 range that KIVI stores them in (|K/V| above 65504): "
+                "this model's cache cannot be quantized with KIVI"
             )
 
     # ---- pass boundaries -------------------------------------------------------------------------------------

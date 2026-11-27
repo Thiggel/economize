@@ -86,14 +86,15 @@ model = economize.load(base, "kv_fp8_tensor")
 
 ## Combining with other techniques
 
-`kv_fp8` is the model's one KV quantizer, so it refuses `kivi`. It composes with eviction, Quest, MInference, weight
-quantization and every drafter:
+`kv_fp8` is the model's one KV quantizer, so it refuses `kivi`. The eviction techniques (`kv_evict`,
+`kv_evict_fused`, DuoAttention) store the covered layers in buffers of their own and are refused too. It composes with
+Quest, MInference, weight quantization and every drafter:
 
 ```python
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.quant import QuantConfig
 
-print(economize.compatible(FP8KVConfig(), KVEvictConfig(method="streaming")))   # True
+print(economize.compatible(FP8KVConfig(), KVEvictConfig(method="streaming")))   # False
 print(economize.compatible(FP8KVConfig(), QuantConfig(format="int8")))          # True
 ```
 

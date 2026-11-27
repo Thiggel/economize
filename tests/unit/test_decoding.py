@@ -470,6 +470,8 @@ def test_static_cache_variants() -> None:
 
 # ---- memory --------------------------------------------------------------------------------------------------------
 _JUMP = economize.JumpConfig(target_layer=2, source_layer=3, exit_layer=4, adaptation="full", predictor="linear")
+# the KV caches refuse trainable layer copies, which write the cache past their hooks
+_JUMP_LORA = economize.JumpConfig(target_layer=2, source_layer=3, exit_layer=4, adaptation="lora", predictor="linear")
 
 
 @pytest.mark.parametrize(
@@ -478,9 +480,9 @@ _JUMP = economize.JumpConfig(target_layer=2, source_layer=3, exit_layer=4, adapt
         (_JUMP,),
         (EarlyExitConfig(exit_layer=3, adaptation="full"),),
         (Eagle3Config(),),
-        (_JUMP, KIVIConfig(bits=4, group_size=2, residual_length=4)),
-        (_JUMP, KVEvictConfig(method="streaming", recent=6, sinks=2)),
-        (_JUMP, KVEvictConfig(method="snapkv", heavy=4, observation_window=2, kernel_size=3)),
+        (_JUMP_LORA, KIVIConfig(bits=4, group_size=2, residual_length=4)),
+        (_JUMP_LORA, KVEvictConfig(method="streaming", recent=6, sinks=2)),
+        (_JUMP_LORA, KVEvictConfig(method="snapkv", heavy=4, observation_window=2, kernel_size=3)),
     ],
     ids=["jump", "early_exit", "eagle3", "jump+kivi", "jump+streaming", "jump+snapkv"],
 )

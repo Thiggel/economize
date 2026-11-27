@@ -1,12 +1,11 @@
-"""SnapKV / prompt-time H2O with the kept entries stored compacted for the attention kernel (``kv_evict_fused``).
+"""SnapKV / prompt-time H2O / PyramidKV decoded on a fused attention kernel over compact pools (``kv_evict_fused``).
 
-``kv_evict`` simulates eviction: the buffers keep every entry and attention masks the evicted ones, so a decode
-kernel still reads every block of the prompt that holds one kept entry. For methods that select once after the
-prompt (``"snapkv"``, ``"pyramidkv"``, ``"h2o_prefill"``) the kept prompt entries never change afterwards, and
-``kv_evict_fused`` copies them, per layer, row and KV head, into compact buffers right after the prompt pass. An
-attention kernel that reads the ``"gathered"`` packed format (:mod:`economize.attention.gathered`, part of
-``"economize"``) then attends over the compact entries plus the dense generated entries and reads
-``kept + generated`` entries per head instead of the whole cache::
+For methods that select once after the prompt (``"snapkv"``, ``"pyramidkv"``, ``"h2o_prefill"``) the kept prompt
+entries never change afterwards. ``kv_evict_fused`` stores every covered layer like ``kv_evict`` does
+(:class:`~economize.techniques.kv_evict.CompactEvictionCache`): after the prompt pass the pool of every row and KV head
+holds only the kept prompt entries, the generated entries are appended behind them, and the evicted entries free their
+memory. A registered fused attention kernel (``"economize"``) then decodes over ``kept + generated`` keys per head
+under the per-head mask the cache builds::
 
     import economize
     import economize.attention
@@ -16,10 +15,9 @@ attention kernel that reads the ``"gathered"`` packed format (:mod:`economize.at
     hf_model = AutoModelForCausalLM.from_pretrained(name, attn_implementation="economize")
     model = economize.apply(hf_model, FusedKVEvictConfig(method="snapkv", heavy=1024, observation_window=32))
 
-The selection, the keep mask and the byte accounting are those of ``kv_evict`` with the same settings, and the
-kernel applies the same mask, so greedy outputs equal those of ``kv_evict`` up to the summation order of the
-softmax. The dense buffers stay allocated (the prompt pass and every ``sdpa`` fallback read them), so the
-technique speeds up attention without reducing the memory the process holds.
+The selection, the keep masks and the byte accounting are those of ``kv_evict`` with the same settings, so greedy
+outputs equal those of ``kv_evict`` up to the summation order of the softmax. The pools are reallocated as they
+grow, so the technique decodes eagerly (no CUDA graphs).
 """
 
 from __future__ import annotations

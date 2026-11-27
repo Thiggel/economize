@@ -228,6 +228,14 @@ class Technique(nn.Module):
         return cls.info.trainable
 
     @classmethod
+    def copies_layers_for(cls, config: TechniqueConfig | None = None) -> bool:
+        """Whether this technique with ``config`` runs copies of base-model layers that write the layers' KV cache
+        (a non-empty :meth:`layer_copies`); ``False`` when ``config`` is ``None``. A technique that makes copies for
+        some configurations extends it, so that a cache wrapper which hooks the base layers can refuse it in
+        :meth:`conflict` before the recipe is built."""
+        return False
+
+    @classmethod
     def simulation_for(cls, config: TechniqueConfig | None = None) -> Simulation | None:
         """How the Hugging Face path of this technique with ``config`` (default: the config class's defaults)
         simulates its saving, ``None`` if it realizes it (see :class:`~economize.Simulation`)."""

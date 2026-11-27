@@ -11,9 +11,10 @@ Every economize technique that works under ``sdpa`` works under ``"economize"``:
 kernel as a member of its family (:func:`.registry.attention_family`). New kernels are added by registering an
 :class:`.registry.AttentionKernel` in :data:`.registry.ATTENTION_KERNELS` (or through the
 ``economize.attention_kernels`` entry-point group). A compressed KV cache can hand the kernel its packed bytes
-next to the dense buffers (:mod:`.packed`); ``"economize"`` reads KIVI codes (:mod:`.kivi`) and the compacted
-prompt entries of a one-shot eviction (:mod:`.gathered`) this way, and the query-selected pages of
-Quest (:mod:`.quest`). A sparse-prefill pattern attached to an attention module (:mod:`.prefill`) makes
+next to the dense buffers (:mod:`.packed`); ``"economize"`` reads KIVI codes (:mod:`.kivi`) and the query-selected
+pages of Quest (:mod:`.quest`) this way. It also reads the ``"gathered"`` format (:mod:`.gathered`, compact prompt
+entries next to dense buffers), which no built-in technique attaches since the eviction caches store only the kept
+entries themselves. A sparse-prefill pattern attached to an attention module (:mod:`.prefill`) makes
 ``"economize"`` attend long fresh prompts over MInference's indexed keys only (:mod:`.minference`).
 :mod:`.sdpa_guard` keeps ``sdpa`` exact where PyTorch 2.13's masked kernel errs (one K/V head, head dims above
 128); adapters of ``sdpa`` models install it. A pass over whole sequences can hand the attention a band-shaped

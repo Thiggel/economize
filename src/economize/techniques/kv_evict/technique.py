@@ -1,29 +1,30 @@
 """The ``kv_evict`` technique: a KV cache that forgets committed entries (StreamingLLM, H2O, SnapKV).
 
-Every generation's cache is wrapped in an :class:`EvictionCache`, which keeps a keep mask ``[B, H_kv, slots]``
-per layer next to the K/V buffers. At the boundaries of every exact pass (see
-:mod:`economize.techniques._kv.wrapper`) the configured :class:`~.policies.EvictionMethod` clears entries of the
-mask below the pass's frontier. A forward pre-hook on every decoder layer intersects the layer's attention mask with
-the keep mask of its cache layer (per KV head, expanded to the query heads), so attention never reads an evicted
-entry, in exact passes and in draft steps alike.
+Every generation's cache is wrapped in an :class:`EvictionCache`. At the boundaries of every exact pass (see
+:mod:`economize.techniques._kv.wrapper`) the configured :class:`~.policies.EvictionMethod` evicts entries below the
+pass's frontier, and the cache frees them: only the kept entries stay stored (:data:`~.storage.EVICTION_STORAGES`).
+A forward pre-hook on every decoder layer hands the layer's attention mask to its cache, which returns the mask of
+the keys it actually holds.
 
-Score-based methods (H2O, SnapKV) accumulate the attention probabilities that the queries of exact passes give to
-every slot: from the returned weights under ``attn_implementation="eager"``, and through an
-:class:`~.tap.AttentionTap` under ``"sdpa"`` (active for the duration of each exact pass). Only committed queries
-count. A prompt's queries are committed at once; the queries of a later exact pass may include draft tokens that
-verification rejects, so their attention waits in :class:`PendingScores` until the next exact pass, whose frontier
-says which of them were accepted (tree compaction and dropped rows move the pending entries along).
+Score-based methods (H2O, SnapKV) keep a keep mask ``[B, H_kv, slots]`` per layer and accumulate the attention
+probabilities that the queries of exact passes give to every slot: from the returned weights under
+``attn_implementation="eager"``, and through an :class:`~.tap.AttentionTap` under ``"sdpa"`` (active for the duration
+of each exact pass). Only committed queries count. A prompt's queries are committed at once; the queries of a later
+exact pass may include draft tokens that verification rejects, so their attention waits in :class:`PendingScores`
+until the next exact pass, whose frontier says which of them were accepted (tree compaction and dropped rows move the
+pending entries along). Their entries live in a pool per KV head
+(:class:`~.compact_scored.CompactEvictionCache`).
 
 Positional methods (StreamingLLM) evict the same slots of every head, a range that only depends on each row's
-frontier. Their caches (:class:`WindowEvictionCache`) keep one cut per row on the host and on the device
-instead of keep masks: no pass boundary reads the device, and the wrapper is CUDA-graph safe.
+frontier. Their caches (:class:`WindowEvictionCache`, stored by :class:`~.compact.CompactWindowCache` as the sinks
+and a ring of the recent entries) keep one cut per row on the host and on the device instead of keep masks: no pass
+boundary reads the device, and the wrapper is CUDA-graph safe. The byte accounting
+(:class:`~economize.techniques._kv.wrapper.RowStats`) counts the entries that remain stored.
 
-How the kept entries are stored is the config's ``storage`` (:data:`~.storage.EVICTION_STORAGES`). Positional
-methods default to ``"compact"`` (:class:`~.compact.CompactWindowCache`): every covered layer keeps the sinks and a
-ring of the recent entries in buffers bounded by the budget, so eviction frees memory. Score-based methods, and
-positional ones with ``storage="masked"``, keep every entry in the dense buffers and only mask the evicted ones,
-which simulates the saving; positions are never reassigned. Either way the byte accounting
-(:class:`~economize.techniques._kv.wrapper.RowStats`) counts the entries that remain visible.
+Eviction cannot run where its cache cannot own the stored entries: next to another KV-cache technique, over caches
+shared across layers, with trainable layer copies, on a draft path (the verifying model reads every entry; the
+drafters of :mod:`economize.techniques.sparse_kv_draft` read a sparse cache for drafts) or with an attention
+implementation other than ``"sdpa"``, ``"eager"`` and ``"economize"``. These raise :class:`~economize.ConfigError`.
 """
 
 from __future__ import annotations
@@ -37,8 +38,8 @@ import torch
 from torch import nn
 
 from ...core.config import TechniqueConfig
-from ...core.metadata import Family, Saving, Simulation, TechniqueInfo
-from ...core.technique import AttachContext, DraftCopies, register_technique
+from ...core.metadata import Exclusion, Family, Saving, TechniqueInfo
+from ...core.technique import AttachContext, Technique, register_technique
 from ...errors import ConfigError, UnsupportedModelError
 from ...runtime import KVCache, current_phase
 from ...runtime.transfer import device_tensor
@@ -87,14 +88,11 @@ class KVEvictConfig(TechniqueConfig):
         beta: PyramidKV: ratio of the bottom layer's prompt budget to the top layer's (about ``2 beta - 1``; 20 as
             in the paper and KVCache-Factory).
         layers: 1-indexed layers whose cache is evicted (empty: every layer).
-        storage: Name in :data:`~.storage.EVICTION_STORAGES`: ``"compact"`` (only the kept entries are stored,
-            positional methods only) or ``"masked"`` (every entry stays in the dense cache, evicted ones are masked:
-            simulated). ``None`` picks ``"compact"`` for positional methods and ``"masked"`` otherwise, and falls
-            back to ``"masked"`` where compact storage cannot run (another KV-cache technique in the recipe, shared
-            caches across layers, trainable layer copies, an attention other than ``"sdpa"`` or ``"eager"``).
-        headroom: Compact storage: ring slots beyond ``recent`` for the uncommitted tokens of one cycle (a verify
-            pass and the drafts before it, a rollback, a prefill chunk). A longer cycle raises
-            :class:`~economize.ConfigError`.
+        storage: Name in :data:`~.storage.EVICTION_STORAGES` (``None``: ``"compact"``, which stores only the kept
+            entries).
+        headroom: Positional methods: ring slots beyond ``recent`` for the uncommitted tokens of one cycle (a verify
+            pass and the drafts before it, a rollback, a prefill chunk); a longer cycle raises
+            :class:`~economize.ConfigError`. Score-based methods: spare pool columns behind the kept entries.
 
     The method options (:attr:`method_options`) that the chosen method does not read
     (:attr:`EvictionMethod.options <economize.techniques.kv_evict.EvictionMethod.options>`) must keep their defaults.
@@ -116,16 +114,14 @@ class KVEvictConfig(TechniqueConfig):
     layers: tuple[int, ...] = ()
     storage: str | None = None
     headroom: int = 256
-    #: Whether the plain eviction caches may store this config's entries compactly (subclasses with caches of
-    #: their own set it to ``False``).
-    compactable: ClassVar[bool] = True
+    #: Whether :attr:`storage` picks the cache from :data:`~.storage.EVICTION_STORAGES` (subclasses with caches of
+    #: their own set it to ``False`` and refuse a ``storage``).
+    registered_storage: ClassVar[bool] = True
 
     @property
     def eviction_storage(self) -> str:
-        """The storage the config asks for: :attr:`storage`, or the default of its method."""
-        if self.storage is not None:
-            return self.storage
-        return "compact" if self.compactable and EVICTION_METHODS.get(self.method).positional else "masked"
+        """The storage in use: :attr:`storage`, or ``"compact"``."""
+        return self.storage if self.storage is not None else "compact"
 
     def __post_init__(self) -> None:
         check_choice("method", self.method, tuple(EVICTION_METHODS.names()))
@@ -143,9 +139,9 @@ class KVEvictConfig(TechniqueConfig):
         check_options(self, f"method={self.method!r}", EVICTION_METHODS.get(self.method).options, self.method_options)
         check_positive("headroom", self.headroom)
         if self.storage is not None:
+            if not self.registered_storage:
+                raise ConfigError(f"{type(self).__name__} keeps its own storage: storage must be None")
             check_choice("storage", self.storage, tuple(EVICTION_STORAGES.names()))
-            if self.storage != "masked" and not self.compactable:
-                raise ConfigError(f"{type(self).__name__} keeps its own storage: storage must be 'masked' or None")
             if EVICTION_STORAGES.get(self.storage).positional_only and not EVICTION_METHODS.get(self.method).positional:
                 raise ConfigError(
                     f"storage={self.storage!r} needs a positional eviction method (such as 'streaming'), "
@@ -209,7 +205,10 @@ class EvictionCache(CacheWrapper):
         owner: The technique that made the cache (its layer hooks act only on caches they own).
         keep: Per cache layer, ``[B, H_kv, num_slots]`` booleans; ``False`` marks evicted entries.
         scores: Per cache layer, accumulated attention ``[B, H_kv, num_slots]`` (score-based methods only).
-        evicted: Whether any entry was evicted yet (attention masks are left untouched until then).
+        evicted: Whether any entry was evicted yet.
+
+    A concrete cache stores the kept entries and implements :meth:`attention_mask`; one whose attention reads keys
+    in another order than the logical slots maps the probabilities back in :meth:`_to_slots`.
     """
 
     def __init__(self, inner: KVCache, owner: KVEvictTechnique) -> None:
@@ -347,28 +346,16 @@ class EvictionCache(CacheWrapper):
         before the layer was written or for a layer the cache does not evict)."""
         return self.keep[layer_idx] if layer_idx in self.keep else None  # noqa: SIM401  (SlotStore has no get)
 
-    @property
-    def masks_attention(self) -> bool:
-        """Whether :meth:`attention_mask` applies the keep masks (once something was evicted)."""
-        return self.evicted
-
     def attention_mask(self, layer_idx: int, mask: torch.Tensor | None) -> torch.Tensor | None:
-        """``mask`` (``[B, 1 or H_q, Q, slots]``, boolean or additive) restricted to the kept entries of cache layer
-        ``layer_idx``. Padding queries keep their mask; ``mask`` itself is never modified. An eager pass while
-        nothing was evicted (as in the prompt pass) gets ``mask`` back, which spares a long prompt its
-        ``[B, H_q, Q, slots]`` copy; a recorded pass always applies the keep masks."""
-        if mask is None or not self.masks_attention or layer_idx not in self.keep:
-            return mask
-        if not self.evicted and not _capturing(mask):
-            return mask
-        keep = self.keep.view(layer_idx, self.active_rows).to(mask.device)
-        keep = keep.repeat_interleave(self.owner.query_group(layer_idx), dim=1)[:, :, None, : mask.shape[-1]]
-        slots = self.active_slots.to(mask.device)
-        padding = (slots == self.trash_slot).view(-1, 1, slots.shape[-1], 1)
-        hidden = ~keep & ~padding
-        if mask.dtype == torch.bool:
-            return mask & ~hidden
-        return mask.masked_fill(hidden, torch.finfo(mask.dtype).min)
+        """The mask (``[B, 1 or H_q, Q, K]``, boolean or additive) of the keys the cache returns to cache layer
+        ``layer_idx`` in this pass, given the layer's mask ``mask`` over the logical slots. Called once per layer and
+        pass by the eviction layer hook, before the layer writes; ``mask`` itself is never modified."""
+        raise NotImplementedError(f"{type(self).__name__} does not store the kept entries")
+
+    def _to_slots(self, x: torch.Tensor) -> torch.Tensor:
+        """``x`` ``[B', H_kv, K]`` or ``[B', H_kv, Q, K]`` over the keys the running layer's attention read, as
+        ``num_slots`` columns over the logical slots (default: the keys are the slots ``0 .. K - 1``)."""
+        return x
 
     # ---- attention scores (AttentionSink) ----------------------------------------------------------------------
     def wants_probs(self) -> bool:
@@ -394,12 +381,13 @@ class EvictionCache(CacheWrapper):
         if self._info.prefill:  # every prompt query is committed
             received = torch.einsum("bhqk,bq->bhk", probs.float().to(scores.device), weight)
             batch, q_heads, keys = received.shape
-            received = received.view(batch, kv_heads, q_heads // kv_heads, keys).sum(2)
+            received = self._to_slots(received.view(batch, kv_heads, q_heads // kv_heads, keys).sum(2))
+            keys = received.shape[-1]
             rows = self.active_rows
             if rows is None:
-                scores[:, :, : keys] += received
+                scores[:, :, :keys] += received
             else:
-                scores[:, :, : keys].index_add_(0, rows.to(scores.device), received)
+                scores[:, :, :keys].index_add_(0, rows.to(scores.device), received)
             return
         slots = self._query_slots(probs.shape[0])[:, query_start : query_start + queries]
         self._pending.append(self._pending_entry(probs.float().to(scores.device) * weight[:, None, :, None], slots))
@@ -430,7 +418,8 @@ class EvictionCache(CacheWrapper):
         scores = self.scores[self.layer]
         batch, q_heads, queries, keys = probs.shape
         kv_heads = scores.shape[1]
-        per_kv = probs.view(batch, kv_heads, q_heads // kv_heads, queries, keys).sum(2)
+        per_kv = self._to_slots(probs.view(batch, kv_heads, q_heads // kv_heads, queries, keys).sum(2))
+        keys = per_kv.shape[-1]
         received = scores.new_zeros(scores.shape[0], kv_heads, queries, scores.shape[2])
         query_slots = torch.full((scores.shape[0], queries), self.trash_slot, dtype=torch.long, device=scores.device)
         rows = self.active_rows
@@ -475,14 +464,12 @@ class WindowEvictionCache(EvictionCache):
     Such a method evicts, in every covered layer and KV head, the slots ``sinks <= slot < cut[b]`` of row ``b``,
     where ``cut[b]`` is the largest :meth:`~.policies.EvictionMethod.window_cut` of the row's exact-pass frontiers and
     prompt-pass ends so far. The cache keeps these cuts as a host list and as a ``[B]`` device tensor and builds the
-    hidden range of an attention mask from them, so it needs no keep masks, its pass boundaries read nothing back
-    from the device, and its byte accounting is computed on the host. It decodes exactly as :class:`EvictionCache`
-    with the method's keep masks.
+    hidden range of the entries a subclass stores from them, so it needs no keep masks, its pass boundaries read nothing
+    back from the device, and its byte accounting is computed on the host.
 
     Over the static cache of CUDA graphs the wrapper lives as long as the cache: one cut tensor per batch size (at a
-    fixed address that the recorded mask reads), refilled at every pass boundary, and attention always applies the
-    cuts, so the recorded passes do not depend on whether a row has evicted yet. Tree compaction moves only slots at
-    or above the frontier, above every cut, so it leaves the cuts alone.
+    fixed address that recorded passes read), refilled at every pass boundary. Tree compaction moves only slots at or
+    above the frontier, above every cut, so it leaves the cuts alone.
     """
 
     def __init__(self, inner: KVCache, owner: KVEvictTechnique) -> None:
@@ -491,10 +478,6 @@ class WindowEvictionCache(EvictionCache):
         self._cuts: list[int] = [0] * inner.batch_size
         self._cut_sets: dict[int, torch.Tensor] = {}  # per batch size: the device cuts
         self._prompt_end: list[int] | None = None  # during a prompt pass: its ends, cut when it ends
-
-    @property
-    def masks_attention(self) -> bool:
-        return self.evicted or self._static
 
     def transform_update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int
@@ -567,40 +550,6 @@ class WindowEvictionCache(EvictionCache):
         hidden = (slot >= self.method.sinks) & (slot < cut[:, None])
         return ~hidden[:, None, :].expand(-1, kv_heads, -1)
 
-    def attention_mask(self, layer_idx: int, mask: torch.Tensor | None) -> torch.Tensor | None:
-        """``mask`` (``[B, 1 or H_q, Q, slots]``, boolean or additive) without the evicted range of every row.
-        Padding queries keep their mask; ``mask`` itself is never modified. An eager pass while no row has evicted
-        (as in the prompt pass) gets ``mask`` back, which spares a long prompt its ``[B, H_q, Q, slots]`` copy; a
-        recorded pass always applies the cuts."""
-        if mask is None or not self.masks_attention or not self.covers(layer_idx):
-            return mask
-        if not _capturing(mask) and all(cut <= self.method.sinks for cut in self._cuts):
-            return mask
-        cut = self._cut_sets.get(len(self._cuts))
-        if cut is None or cut.device != mask.device:
-            cut = self._sync(mask.device)
-            assert cut is not None
-        rows = self.active_rows
-        if rows is not None:
-            cut = cut.index_select(0, rows.to(cut.device))
-        slot = torch.arange(mask.shape[-1], device=mask.device)
-        hidden = (slot >= self.method.sinks) & (slot < cut[:, None])  # [B', slots]
-        slots = self.active_slots.to(mask.device)
-        padding = (slots == self.trash_slot).view(-1, 1, slots.shape[-1], 1)
-        hidden = hidden[:, None, None, :] & ~padding
-        heads = self.evicting_heads(layer_idx, mask.device)
-        if heads is not None:
-            hidden = hidden & heads
-        if mask.dtype == torch.bool:
-            return mask & ~hidden
-        return mask.masked_fill(hidden, torch.finfo(mask.dtype).min)
-
-    def evicting_heads(self, layer_idx: int, device: torch.device) -> torch.Tensor | None:
-        """``[1, H_q, 1, 1]`` booleans of the query heads whose window cache layer ``layer_idx`` evicts, or
-        ``None`` for every head (the default). A subclass that returns a mask must keep it at a fixed address on
-        ``device`` while the cache lives (CUDA graphs read it)."""
-        return None
-
     def on_gather(self, rows: torch.Tensor, src: torch.Tensor, dst: torch.Tensor) -> None:
         pass
 
@@ -621,8 +570,12 @@ class KVEvictTechnique(KVCacheTechnique):
     See :class:`KVEvictConfig`. Training-free; no parameters.
 
     A :attr:`positional <.policies.EvictionMethod.positional>` method (StreamingLLM) gets a
-    :class:`~.compact.CompactWindowCache` (or, with ``storage="masked"``, a :class:`WindowEvictionCache`) and runs
-    under CUDA graphs; the others keep per-head keep masks and decode eagerly. :attr:`storage` is the storage in use.
+    :class:`~.compact.CompactWindowCache` and runs under CUDA graphs; the others keep per-head keep masks, store their
+    kept entries in a :class:`~.compact_scored.CompactEvictionCache` and decode eagerly. :attr:`storage` is the
+    storage in use.
+
+    Raises:
+        ConfigError: (at attach) the cache cannot own the stored entries (see the module docstring).
     """
 
     name: ClassVar[str] = KVEvictConfig.technique
@@ -631,9 +584,12 @@ class KVEvictTechnique(KVCacheTechnique):
         family=Family.KV_EVICTION,
         saves=Saving.KV_MEMORY | Saving.COMPUTE,
         lossless=False,
+        excludes=(
+            Exclusion(Family.KV_QUANTIZATION, "both store the cache's layers in buffers they own"),
+            Exclusion(Family.SPARSE_DECODE, "the sparse reads index the logical slots, which eviction compacts"),
+        ),
     )
     order: ClassVar[int] = 20
-    draft_copies: ClassVar[DraftCopies | None] = DraftCopies.SHARED
     config: KVEvictConfig
 
     def __init__(self, config: KVEvictConfig, adapter: ArchAdapter) -> None:
@@ -644,31 +600,26 @@ class KVEvictTechnique(KVCacheTechnique):
         self.running: EvictionCache | None = None  # the cache of the decoder layer that is running
         self._handles: list[RemovableHandle] = []
         self.storage = config.eviction_storage
-        self._draft = False  # attached to a draft view: only the draft path's reads are masked
 
     @classmethod
-    def simulation_for(cls, config: TechniqueConfig | None = None) -> Simulation | None:
-        resolved = config if config is not None else cls.config_class
-        if not getattr(resolved, "compactable", False):  # duo_attention's defaults cannot even be built
-            return super().simulation_for(config)
-        if isinstance(resolved, type):
-            resolved = resolved()
-        assert isinstance(resolved, KVEvictConfig)
-        return cls._storage_simulation(resolved.eviction_storage)
-
-    def simulation(self) -> Simulation | None:
-        if not self.config.compactable:
-            return super().simulation()
-        return self._storage_simulation(self.storage)
-
-    @classmethod
-    def _storage_simulation(cls, storage: str) -> Simulation | None:
-        simulation = EVICTION_STORAGES.get(storage).simulation
-        return simulation.within(cls.info.saves) if simulation is not None else None
+    def conflict(
+        cls, config: TechniqueConfig | None, other: type[Technique], other_config: TechniqueConfig | None
+    ) -> str | None:
+        reason = super().conflict(config, other, other_config)
+        if reason is None and issubclass(other, KVCacheTechnique):
+            reason = (
+                f"{cls.name} stores only the kept entries in buffers it owns, and {other.name} wraps the same cache"
+            )
+        if reason is None and other.copies_layers_for(other_config):
+            reason = (
+                f"{other.name} runs trainable copies of the model's layers, which write the cache past the hooks "
+                f"that let {cls.name} store only the kept entries"
+            )
+        return reason
 
     def make_wrapper(self, cache: KVCache) -> CacheWrapper:
-        if isinstance(cache, CacheWrapper) and self.storage != "masked":  # another wrapper owns the buffers
-            return EVICTION_STORAGES.get("masked").factory(cache, self)
+        if isinstance(cache, CacheWrapper):  # attach() refuses every recipe that gets here
+            raise ConfigError(f"{self.name}: another wrapper ({type(cache).__name__}) owns the cache buffers")
         return EVICTION_STORAGES.get(self.storage).factory(cache, self)
 
     def query_group(self, cache_layer: int) -> int:
@@ -677,48 +628,33 @@ class KVEvictTechnique(KVCacheTechnique):
         return geometry.heads // geometry.kv_heads
 
     def attach(self, model: nn.Module, adapter: ArchAdapter, context: AttachContext | None = None) -> None:
-        self._draft = False
-        self._resolve_storage(self._compact_blocker(adapter, context or AttachContext()))
+        reason = self._storage_blocker(adapter, context or AttachContext())
+        if reason is not None:
+            raise ConfigError(f"{self.name} cannot run here: {reason}")
         self._install()
 
-    def attach_draft(self, model: nn.Module, view: ArchAdapter, context: AttachContext | None = None) -> None:
-        """On a draft path the draft layers mask the evicted entries, and the base layers keep full reads: their
-        hooks only tell the cache which layer runs, so that exact passes still score the entries. The entries stay
-        stored for the verifying model, so the storage is ``"masked"``."""
-        self._draft = True
-        self._resolve_storage("the verifying model of a draft path reads every entry")
-        self._install()
-
-    def _resolve_storage(self, blocker: str | None) -> None:
-        """Fall back to ``"masked"`` storage when ``blocker`` names why the configured one cannot run (an explicit
-        ``storage`` raises instead)."""
-        if self.storage == "masked" or blocker is None:
-            return
-        if self.config.storage is not None:
-            raise ConfigError(f"storage={self.storage!r} cannot run here: {blocker}; use storage='masked'")
-        self.storage = "masked"
-
-    def _compact_blocker(self, adapter: ArchAdapter, context: AttachContext) -> str | None:
-        """Why compact storage cannot run on this model and recipe (``None`` if it can)."""
+    def _storage_blocker(self, adapter: ArchAdapter, context: AttachContext) -> str | None:
+        """Why the cache cannot own the stored entries on this model and recipe (``None`` if it can)."""
         others = [t.name for t in context.techniques if t is not self and isinstance(t, KVCacheTechnique)]
         if others:
             return f"another KV-cache technique ({', '.join(others)}) wraps the same cache"
-        if adapter.attn_implementation not in ("sdpa", "eager"):
-            return f"it needs attn_implementation 'sdpa' or 'eager', got {adapter.attn_implementation!r}"
+        if adapter.attn_implementation not in self.attention_implementations():
+            names = " or ".join(repr(n) for n in self.attention_implementations())
+            return f"it needs attn_implementation {names}, got {adapter.attn_implementation!r}"
         if any(adapter.kv_source(index) != index for index in range(1, adapter.num_layers + 1)):
             return "layers share caches"
         if context.layer_copies():
             return "the recipe runs trainable layer copies, which the eviction hooks do not reach"
         return None
 
+    def attention_implementations(self) -> tuple[str, ...]:
+        """The attention implementations whose masks the cache rewrites."""
+        return ("sdpa", "eager")
+
     def detach(self) -> None:
         for handle in self._handles:
             handle.remove()
         self._handles = []
-
-    def detach_draft(self) -> None:
-        self.detach()
-        self._draft = False
 
     def refresh(self) -> None:
         self.detach()
@@ -726,16 +662,12 @@ class KVEvictTechnique(KVCacheTechnique):
 
     def _install(self) -> None:
         eager = self.method.needs_scores and self.adapter.attn_implementation == "eager"
-        base = self.adapter.base_adapter
         for index in range(1, self.adapter.num_layers + 1):
-            hooked = [(self.adapter.layer(index), True)]
-            if self._draft:
-                hooked.append((base.layer(index), False))
-            for layer, masking in hooked:
-                pre, post = _layer_hooks(self, index, masking=masking)
-                self._handles.append(layer.register_forward_pre_hook(pre, with_kwargs=True))
-                self._handles.append(layer.register_forward_hook(post, with_kwargs=True, always_call=True))
-            attention = base.attention_module(index)  # scores come from the exact passes
+            pre, post = _layer_hooks(self, index)
+            layer = self.adapter.layer(index)
+            self._handles.append(layer.register_forward_pre_hook(pre, with_kwargs=True))
+            self._handles.append(layer.register_forward_hook(post, with_kwargs=True, always_call=True))
+            attention = self.adapter.attention_module(index)
             if eager and attention is not None:
                 self._handles.append(attention.register_forward_hook(_weights_hook(self)))
 
@@ -749,9 +681,9 @@ def _capturing(mask: torch.Tensor) -> bool:
     return mask.is_cuda and torch.cuda.is_current_stream_capturing()
 
 
-def _layer_hooks(technique: KVEvictTechnique, index: int, masking: bool = True) -> tuple[_PreHook, _PostHook]:
+def _layer_hooks(technique: KVEvictTechnique, index: int) -> tuple[_PreHook, _PostHook]:
     """Pre- and post-hooks of decoder layer ``index``. Closures (not bound methods) so that a deep copy of the layer
-    keeps hooks that point at the same technique. Without ``masking`` the hooks only set the running layer."""
+    keeps hooks that point at the same technique."""
 
     def pre(
         module: nn.Module, args: tuple[object, ...], kwargs: dict[str, object]
@@ -761,8 +693,6 @@ def _layer_hooks(technique: KVEvictTechnique, index: int, masking: bool = True) 
             return None
         cache.layer = technique.adapter.kv_source(index) - 1
         technique.running = cache
-        if not masking:
-            return None
         mask = cast("torch.Tensor | None", kwargs.get("attention_mask"))
         masked = cache.attention_mask(cache.layer, mask)
         if masked is mask:

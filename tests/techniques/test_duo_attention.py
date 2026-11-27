@@ -12,6 +12,8 @@ import economize
 from economize import DecodeConfig
 from economize.errors import ConfigError, IncompatibleTechniquesError
 from economize.runtime import phase
+from economize.techniques._kv import innermost
+from economize.techniques._kv.wrapper import held_bytes
 from economize.techniques.duo_attention import (
     PATTERN_FILE,
     DuoAttentionCache,
@@ -23,6 +25,7 @@ from economize.techniques.duo_attention import (
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.prune import DepthPruneConfig
 from helpers import VOCAB, make_tiny_model
+from kv_reference import ReferenceDuoCache, use_reference_eviction
 
 PREFIX, TOTAL = 16, 48
 SINKS, RECENT = 3, 8
@@ -47,10 +50,12 @@ def _config(**fields: object) -> DuoAttentionConfig:
     return DuoAttentionConfig(**{**settings, "recent": RECENT, **fields})
 
 
-def _teacher_forced(model: economize.EfficientModel, seq: torch.Tensor, name: str) -> tuple[torch.Tensor, object]:
+def _teacher_forced(
+    model: economize.EfficientModel, seq: torch.Tensor, name: str, slots: int = 64
+) -> tuple[torch.Tensor, object]:
     """Logits of ``seq`` from a prefill of :data:`PREFIX` tokens and single-token decode steps, and the cache."""
     runner = model.runner
-    cache = model.techniques[name].wrap_cache(runner.new_cache(64))
+    cache = model.techniques[name].wrap_cache(runner.new_cache(slots))
     ctx = runner.context(cache, torch.arange(PREFIX)[None], trusted=True)
     with phase("prefill"):
         out = [runner.logits(runner.forward(seq[:, :PREFIX], ctx).final)[0]]
@@ -227,7 +232,7 @@ def test_all_streaming_is_streaming_llm_and_none_is_the_model() -> None:
     logits, _ = _teacher_forced(model, seq, "duo_attention")
     assert torch.equal(logits, expected)
     modelled = {key: value for key, value in streaming.techniques["kv_evict"].kv_stats().items()
-                if key not in ("kv_bytes_allocated_batch", "kv_bytes_simulated")}
+                if key != "kv_bytes_allocated_batch"}
     assert modelled.items() <= model.techniques["duo_attention"].kv_stats().items()
     base = make_tiny_model()
     exact = economize.apply(base, _config(sparsity=0.0, threshold=None))
@@ -247,12 +252,123 @@ def test_batched_decoding_matches_single_rows(cycle: int) -> None:
     assert batched == single
 
 
+# ---- the split storage against the dense reference of the tests ----
+def _reference(model: economize.EfficientModel) -> economize.EfficientModel:
+    use_reference_eviction(model, "duo_attention")
+    return model
+
+
+@pytest.mark.parametrize("attn", ["sdpa", "eager"])
+def test_split_storage_matches_the_dense_reference_logits(attn: str) -> None:
+    """Retrieval heads in the inner cache and streaming heads in sinks + ring give the logits of the dense cache with
+    the streaming heads' evicted entries masked, and the bytes the reference only modelled."""
+    seq = _sequence(3)
+    config = _config(headroom=4)
+    logits, cache = _teacher_forced(economize.apply(make_tiny_model(attn=attn), config), seq, "duo_attention")
+    reference = _reference(economize.apply(make_tiny_model(attn=attn), config))
+    expected, dense = _teacher_forced(reference, seq, "duo_attention")
+    assert isinstance(dense, ReferenceDuoCache)
+    torch.testing.assert_close(logits, expected, atol=1e-5, rtol=1e-5)
+    for layer in range(6):
+        k, _ = cache.read(layer)
+        k_ref, _ = dense.read(layer)
+        streaming_heads = STREAMING.get(layer, (False, False))
+        if any(streaming_heads):  # the streaming heads hold the sinks and the ring, which covers the window
+            held = torch.zeros(k.shape[2], dtype=torch.bool)
+            labels = cache._owned_held(layer)[0]
+            held[labels[labels >= 0]] = True
+            assert held.sum() == cache.sinks + cache.ring_size
+        for head, streaming in enumerate(streaming_heads):
+            if streaming:
+                kept = dense.kept(layer)[0, head]
+                assert not (kept[: TOTAL - 1] & ~held[: TOTAL - 1]).any()
+                torch.testing.assert_close(k[0, head][held], k_ref[0, head][held])
+                empty = ~held
+                empty[cache.trash_slot] = False  # padding writes land there
+                assert not k[0, head][empty].any()
+            else:
+                torch.testing.assert_close(k[0, head], k_ref[0, head])
+
+
+@pytest.mark.parametrize("attn", ["sdpa", "eager"])
+@pytest.mark.parametrize("cycle", [1, 4])
+def test_split_storage_decodes_like_the_dense_reference(attn: str, cycle: int) -> None:
+    """Greedy batched decoding (rows of different lengths, with and without lossless drafting) gives the tokens of
+    the dense reference."""
+    lengths = [24, 17, 30]
+    tokens = []
+    for reference in (False, True):
+        base = make_tiny_model(attn=attn)
+        config = _config(headroom=8)  # a ring that wraps within these lengths
+        model = economize.apply(base, config) if cycle == 1 else _identity_jump(base, config, cycle_length=cycle)
+        if reference:
+            _reference(model)
+        tokens.append([r.tokens.tolist() for r in model.decode_batch(_prompts(), lengths)])
+    assert tokens[0] == tokens[1]
+
+
+@pytest.mark.parametrize(
+    "decoding",
+    [
+        DecodeConfig(cycle_length=1, prefill_chunk=5),
+        DecodeConfig(cycle_length=1, prefill_chunk=16),
+        DecodeConfig(cycle_length=4, draft_policy="dynamic_tree",
+                     draft_policy_options={"depth": 3, "topk": 2, "total_tokens": 6}),
+    ],
+    ids=["chunk5", "chunk16", "tree"],
+)
+def test_split_storage_chunks_and_trees_decode_like_the_dense_reference(decoding: DecodeConfig) -> None:
+    """Chunks within the headroom write into the ring, longer ones take the eager route (concatenate, then keep the
+    window); trees gather the accepted path inside the ring and the retrieval heads' buffer."""
+    prompts = [torch.randint(1, VOCAB, (37,), generator=torch.Generator().manual_seed(seed)) for seed in (0, 1)]
+    tokens = []
+    for reference in (False, True):
+        config = _config(headroom=16, recent=32)  # a tree cycle writes up to 13 uncommitted tokens
+        model = _identity_jump(make_tiny_model(), config, cycle_length=4)
+        if reference:
+            _reference(model)
+        tokens.append([r.tokens.tolist() for r in model.decode_batch(prompts, [20, 13], decoding=decoding)])
+    assert tokens[0] == tokens[1]
+
+
+def test_split_storage_frees_the_streaming_heads_entries() -> None:
+    """The inner cache holds only the retrieval heads of a mixed layer and nothing of an all-streaming layer; the
+    streaming heads hold sinks + ring + trash; the cache holds fewer bytes than the dense reference."""
+    seq = torch.randint(0, VOCAB, (1, 200), generator=torch.Generator().manual_seed(0))
+    model = economize.apply(make_tiny_model(), _config(headroom=8))
+    _, cache = _teacher_forced(model, seq, "duo_attention", slots=256)
+    inner = innermost(cache).keys
+    for layer in range(6):
+        streaming = STREAMING.get(layer, (False, False))
+        if all(streaming):
+            assert layer not in inner and cache._store.keys[layer].shape[1] == 2
+        elif any(streaming):
+            assert inner[layer].shape[1] == 1 and cache._store.keys[layer].shape[1] == 1
+        else:
+            assert inner[layer].shape[1] == 2 and layer not in cache._store.keys
+    assert all(keys.shape[2] == cache.physical_slots for keys in cache._store.keys.values())
+    assert cache.physical_slots == SINKS + RECENT + 8 + 1
+    reference = _reference(economize.apply(make_tiny_model(), _config(headroom=8)))
+    _, dense = _teacher_forced(reference, seq, "duo_attention", slots=256)
+    assert held_bytes(cache) < held_bytes(dense)
+    stats = model.techniques["duo_attention"].kv_stats()
+    assert stats["kv_bytes_simulated"] == 0.0
+    dense = reference.techniques["duo_attention"].kv_stats()["kv_bytes_allocated_batch"]
+    assert stats["kv_bytes_allocated_batch"] < dense
+
+
+def test_storage_is_its_own() -> None:
+    """DuoAttention stores its heads itself: a kv_evict storage name is refused."""
+    with pytest.raises(ConfigError, match="storage"):
+        _config(storage="compact")
+
+
 def test_clashes_with_other_kv_eviction() -> None:
     with pytest.raises(IncompatibleTechniquesError):
         economize.apply(make_tiny_model(), _config(), KVEvictConfig(recent=8))
     info = economize.TECHNIQUES.get("duo_attention").info
     assert info.family == economize.TECHNIQUES.get("kv_evict").info.family
-    assert info.simulation(_config()) is not None
+    assert info.simulation(_config()) is None
 
 
 def test_refuses_depth_pruning() -> None:

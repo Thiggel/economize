@@ -99,16 +99,20 @@ model.decode(ids[0], 64, decoding=economize.DecodeConfig(cycle_length=3))
 
 ## Combining with other techniques
 
-DMTD composes with techniques that are not drafters, for example a 4-bit KV cache:
+DMTD composes with techniques that are not drafters, for example a 4-bit KV cache. KIVI stores the cache in
+packed buffers that it fills from the base model's layers, so it refuses the trainable layer copies of
+`adaptation="full"` (they would write the cache past those layers); with LoRA or a frozen late stack the draft
+steps run the base layers and the pair composes:
 
 ```python
 from economize.techniques.kv_quant.kivi import KIVIConfig
 
-print(economize.compatible("dmtd", "kivi"))  # True
+dmtd_lora = DmtdConfig(decoding_layers=8, cycle_length=3, adaptation="lora")
+print(economize.compatible(dmtd_lora, KIVIConfig(bits=4)))  # True
+print(economize.compatible("dmtd", "kivi"))  # False: the default adaptation="full" runs layer copies
 
 model.detach()
-model = economize.apply(base, KIVIConfig(bits=4), DmtdConfig(decoding_layers=8, cycle_length=3),
-                        calibration=calibration)
+model = economize.apply(base, KIVIConfig(bits=4), dmtd_lora, calibration=calibration)
 result = model.decode(ids[0], 64, decoding=model.techniques["dmtd"].decode_config())
 ```
 

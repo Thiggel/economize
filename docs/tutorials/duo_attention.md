@@ -12,7 +12,11 @@ penalty that pushes them towards streaming. The heads with the lowest gate value
 economize trains the gates with `train_pattern` and writes the pattern directory of the reference implementation,
 so patterns trained here and the released ones load the same way. At decoding time every head attends to the whole
 prompt, and afterwards a streaming head sees the first `sinks` entries and the last `recent` committed entries. The
-cache is the positional StreamingLLM cache of [`kv_evict`](kv_evict.md) applied per head. The method is lossy.
+cache stores the heads apart. The retrieval heads of a layer keep every entry in the model's cache, which allocates
+only their heads, and the streaming heads keep the sinks and a ring of recent entries, the StreamingLLM buffers of
+[`kv_evict`](kv_evict.md) restricted to those heads, so their evicted entries free their memory. In a layer with both
+kinds of heads, attention reads a copy of the two stores laid out over the positions, made anew for every pass and
+freed after it. The method is lossy.
 
 ## Setup
 
@@ -105,16 +109,21 @@ skips the tiles of the cache that the streaming heads no longer see.
 
 ## Combining with other techniques
 
-A model has at most one eviction technique, so DuoAttention refuses `kv_evict` and `kv_evict_fused`. It composes
-with the KV quantizers (`kivi`, `kivi_fused`, `kv_fp8`, `kv_fp8_fused`), with Quest and with MInference:
+A model has at most one eviction technique, so DuoAttention refuses `kv_evict` and `kv_evict_fused`. The streaming
+heads' buffers take the place of the cache that the KV quantizers (`kivi`, `kivi_fused`, `kv_fp8`, `kv_fp8_fused`)
+store, Quest and the sparse drafts of MagicDec and TriForce read entries by their position in the full cache, and the
+trainable layer copies of `dmtd` write the cache past the layers that DuoAttention hooks, so all of these are refused.
+DuoAttention composes with MInference and with speculative decoding:
 
 ```python
 from economize.core.compatibility import incompatibility
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.kv_quant import KIVIConfig
+from economize.techniques.minference import MInferenceConfig
 
-print(economize.compatible(config, KIVIConfig(bits=4)))   # True
+print(incompatibility(config, KIVIConfig(bits=4)))
 print(incompatibility(config, KVEvictConfig(method="streaming")))
+print(economize.compatible(config, MInferenceConfig()))   # True
 ```
 
 ## Serving
