@@ -68,7 +68,7 @@ class KangarooAdapter(nn.Module):
             batch, heads, length, dim = q.shape
             grouped = q.reshape(batch, self.num_kv_heads, repeat * length, dim)
             attended = F.scaled_dot_product_attention(grouped, keys, values, attn_mask=visible)
-            return attended.view(batch, heads, length, dim)
+            return attended.reshape(batch, heads, length, dim)
         if repeat > 1:
             keys, values = keys.repeat_interleave(repeat, 1), values.repeat_interleave(repeat, 1)
         return F.scaled_dot_product_attention(q, keys, values, attn_mask=visible, is_causal=visible is None)
