@@ -24,7 +24,7 @@ from economize.techniques.kv_evict import (
     KVEvictTechnique,
     WindowEvictionCache,
 )
-from economize.techniques.kv_quant import FP8KVConfig, KIVIConfig
+from economize.techniques.kv_quant import KIVIConfig
 from economize.techniques.quest import QuestConfig
 from helpers import VOCAB, make_tiny_model
 from kv_reference import use_reference_eviction
@@ -143,10 +143,11 @@ def test_only_the_compact_storage_is_registered() -> None:
 
 @pytest.mark.parametrize(
     ("other", "attn"),
-    [(KIVIConfig(), "sdpa"), (FP8KVConfig(), "sdpa"), (QuestConfig(page_size=16, token_budget=32), "economize")],
+    [(KIVIConfig(), "sdpa"), (QuestConfig(page_size=16, token_budget=32), "economize")],
 )
 def test_compact_refuses_another_kv_technique(other: Any, attn: str) -> None:
-    """Eviction owns the buffers of the layers it stores, so it refuses every other KV-cache technique."""
+    """Eviction owns the buffers of the layers it stores, so it refuses every KV-cache technique that provides no
+    entry codec (``kv_fp8`` provides one, see ``test_kv_evict_fp8.py``)."""
     install()
     with pytest.raises((ConfigError, IncompatibleTechniquesError), match="kv_evict"):
         economize.apply(make_tiny_model(attn=attn), other, KVEvictConfig(recent=8))

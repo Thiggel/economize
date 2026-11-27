@@ -33,7 +33,7 @@ from ...runtime.transfer import device_tensor
 from ...validation import check_number
 from .._kv import CacheWrapper, layer_indices
 from ..kv_evict.compact import _FRESH, _NARROW, CompactWindowCache
-from ..kv_evict.technique import KVEvictConfig, KVEvictTechnique
+from ..kv_evict.technique import KVEvictConfig, KVEvictTechnique, check_storable
 from ..prune.technique import DepthPruneTechnique
 from .pattern import full_attention_heads, read_pattern, read_scores
 
@@ -207,12 +207,12 @@ class DuoAttentionCache(CompactWindowCache):
         return not all(self.streaming[layer_idx])
 
     def owned_buffers(self) -> dict[int, torch.Tensor]:
-        return {
-            layer: self.stand_in(
-                keys.shape[0], len(self.streaming[layer]), self.num_slots, keys.shape[3], keys.dtype, keys.device
-            )
-            for layer, keys in self._store.keys.items()
-        }
+        stand_ins = {}
+        for layer, keys in self._store.keys.items():
+            dim, dtype = self._stand_in_geometry(layer, keys)
+            heads = len(self.streaming[layer])
+            stand_ins[layer] = self.stand_in(keys.shape[0], heads, self.num_slots, dim, dtype, keys.device)
+        return stand_ins
 
     def _place_heads(self, device: torch.device) -> None:
         """Copy the head split of every mixed layer to ``device`` (kept at fixed addresses for CUDA graphs)."""
@@ -288,14 +288,18 @@ class DuoAttentionCache(CompactWindowCache):
             )
         kind, labels = route
         _, retrieval, streaming = self._heads_on(layer_idx, key_states.device)
-        stream_k, stream_v = key_states.index_select(1, streaming), value_states.index_select(1, streaming)
+        retrieval_k, retrieval_v = key_states.index_select(1, retrieval), value_states.index_select(1, retrieval)
         if kind == _FRESH:
-            self.inner.write(layer_idx, key_states.index_select(1, retrieval), value_states.index_select(1, retrieval))
-            self._prune_write(layer_idx, stream_k, stream_v)
-            return key_states, value_states
-        full_k, full_v = self.inner.update(
-            key_states.index_select(1, retrieval), value_states.index_select(1, retrieval), layer_idx, *args, **kwargs
+            # The inner cache stores the retrieval heads in its own format; the codec encodes every entry on its
+            # own, so decoding the codes of all heads gives what each store hands back.
+            key_codes, value_codes = self._encode(layer_idx, key_states, value_states)
+            self.inner.write(layer_idx, retrieval_k, retrieval_v)
+            self._prune_write(layer_idx, key_codes.index_select(1, streaming), value_codes.index_select(1, streaming))
+            return self._decode(layer_idx, key_codes, value_codes)
+        stream_k, stream_v = self._encode(
+            layer_idx, key_states.index_select(1, streaming), value_states.index_select(1, streaming)
         )
+        full_k, full_v = self.inner.update(retrieval_k, retrieval_v, layer_idx, *args, **kwargs)
         if kind == _NARROW:
             ring_k, ring_v = self._ring_write(layer_idx, stream_k, stream_v, labels)
         else:
@@ -303,6 +307,7 @@ class DuoAttentionCache(CompactWindowCache):
             ring_k = torch.cat([ring_k, stream_k.to(ring_k.dtype)], dim=2)
             ring_v = torch.cat([ring_v, stream_v.to(ring_v.dtype)], dim=2)
             self._prune_write(layer_idx, stream_k, stream_v)
+        ring_k, ring_v = self._decode(layer_idx, ring_k, ring_v)
         return (
             self._assemble(full_k, ring_k, labels, retrieval, streaming),
             self._assemble(full_v, ring_v, labels, retrieval, streaming),
@@ -326,7 +331,10 @@ class DuoAttentionCache(CompactWindowCache):
             return
         _, retrieval, streaming = self._heads_on(layer_idx, key_states.device)
         self.inner.write(layer_idx, key_states.index_select(1, retrieval), value_states.index_select(1, retrieval))
-        self._store_write(layer_idx, key_states.index_select(1, streaming), value_states.index_select(1, streaming))
+        self._store_write(
+            layer_idx,
+            *self._encode(layer_idx, key_states.index_select(1, streaming), value_states.index_select(1, streaming)),
+        )
 
     def read(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         if not self._owns(layer_idx) or not self._mixed(layer_idx):
@@ -335,7 +343,7 @@ class DuoAttentionCache(CompactWindowCache):
             raise KeyError(f"layer {layer_idx} has not written to the cache yet")
         full_k, full_v = self.inner.read(layer_idx)
         _, retrieval, streaming = self._heads_on(layer_idx, full_k.device)
-        ring_k, ring_v = self._owned(layer_idx)
+        ring_k, ring_v = self._decode(layer_idx, *self._owned(layer_idx))
         held = self._owned_held(layer_idx)
         return (
             self._assemble(full_k, ring_k, held, retrieval, streaming),
@@ -348,8 +356,8 @@ class DuoAttentionCache(CompactWindowCache):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         whole = self.dense_bytes(keys, committed)
         streaming = sum(self.streaming[layer_idx])
-        hidden = self._hidden_counts(committed) * streaming * 2.0 * keys.shape[3] * keys.element_size()
-        return whole - hidden, whole
+        entries = committed * keys.shape[1] - self._hidden_counts(committed) * streaming
+        return entries * 2.0 * self._entry_bytes(layer_idx, keys), whole
 
     def kept(self, layer_idx: int) -> torch.Tensor | None:
         kept = super().kept(layer_idx)
@@ -378,7 +386,6 @@ class DuoAttentionTechnique(KVEvictTechnique):
         saves=Saving.KV_MEMORY | Saving.COMPUTE,
         lossless=False,
         excludes=(
-            Exclusion(Family.KV_QUANTIZATION, "both store the cache's layers in buffers they own"),
             Exclusion(
                 Family.SPARSE_DECODE, "the sparse reads index the logical slots, which the streaming heads compact"
             ),
@@ -406,8 +413,7 @@ class DuoAttentionTechnique(KVEvictTechnique):
         return reason
 
     def make_wrapper(self, cache: KVCache) -> CacheWrapper:
-        if isinstance(cache, CacheWrapper):  # attach() refuses every recipe that gets here
-            raise ConfigError(f"{self.name}: another wrapper ({type(cache).__name__}) owns the cache buffers")
+        check_storable(self.name, cache)
         return DuoAttentionCache(cache, self)
 
     def describe(self) -> dict[str, object]:

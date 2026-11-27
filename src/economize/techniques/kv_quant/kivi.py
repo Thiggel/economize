@@ -276,8 +276,8 @@ class KIVITechnique(KVCacheTechnique):
         reason = super().conflict(config, other, other_config)
         if reason is None and issubclass(other, KVCacheTechnique):
             reason = (
-                f"{cls.name} stores its layers as packed codes in a cache it owns, and {other.name} wraps the same "
-                "cache"
+                f"{cls.name} stores its layers as packed codes in a cache it owns (keys quantized per channel over "
+                f"groups of tokens, so no single entry has a code of its own), and {other.name} wraps the same cache"
             )
         if reason is None and other.copies_layers_for(other_config):
             reason = (

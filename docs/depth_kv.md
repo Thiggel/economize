@@ -71,8 +71,14 @@ with each row's frontier: every slot below it holds the K/V of a committed token
 frontier never moves back. Quantization and eviction act only below the frontier, so draft K/V stay in full
 precision and rollback of rejected drafts needs no extra work. Wrappers nest: `wrap_cache` reduces over all
 attached KV techniques in recipe order. The built-in KV caches each store the cache layers they cover in buffers of
-their own (packed codes, fp8 bytes, eviction pools and rings), so they refuse one another with
-`IncompatibleTechniquesError`; a wrapper registered by an extension that only reads or masks the entries can nest
+their own (packed codes, fp8 bytes, eviction pools and rings). The eviction caches (`kv_evict`, `kv_evict_fused`,
+`duo_attention`) wrap `kv_fp8` and store its entry codes in their pools and rings: fp8 bytes, followed under
+`scale="token"` by the entry's fp32 scale (`FP8EntryCodec`, through the `EntryCodec` interface of
+`techniques/_kv/codec.py`), and every read decodes them as `kv_fp8` decodes its own bytes. This works because fp8
+encodes each entry on its own. KIVI quantizes keys per channel over groups of tokens and keeps a full-precision
+residual, so no single entry has a code an eviction pool could hold, and `kv_fp8_fused` hands its kernel the fp8
+pages it owns; these pairs, and every other pair of built-in KV caches, refuse one another with
+`IncompatibleTechniquesError`. A wrapper registered by an extension that only reads or masks the entries can nest
 with them.
 
 **Cost accounting.** `DepthTechnique.cost_summary(result)` adds the policy's `DepthMeter` to the result's cost
@@ -88,7 +94,7 @@ and `kv_stats(row)` report, per row, `kv_bytes` (committed entries held at the l
 (summed over exact passes), both again without compression (`*_full`), `kv_passes` and `kv_compression`. These
 values are modelled: KIVI counts `bits / 8` bytes per quantized element plus an fp16 scale and zero point per group
 (4 bytes each once a scale stayed in fp32), fp8 one byte per element plus an fp32 scale per token and head under
-`scale="token"`, and eviction counts the entries it keeps. Two more keys say what the path holds. `kv_bytes_allocated_batch` is measured: the bytes of every tensor storage of the
+`scale="token"`, and eviction counts the entries it keeps (at the fp8 entry size when it wraps `kv_fp8`). Two more keys say what the path holds. `kv_bytes_allocated_batch` is measured: the bytes of every tensor storage of the
 cache and its wrappers (buffers, codes, scales, masks, rings), for the whole batch, the largest value at an exact
 pass. `kv_bytes_simulated` is 1.0 when the technique's path keeps the dense buffers (its `simulation()` names
 `KV_MEMORY`), so that `kv_bytes` there models a saving the path does not realize. No built-in KV technique does this on

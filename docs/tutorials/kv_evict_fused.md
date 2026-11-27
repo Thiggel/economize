@@ -87,18 +87,22 @@ base.set_attn_implementation("economize")
 ## Combining with other techniques
 
 `kv_evict_fused` is the model's eviction technique, so it refuses `kv_evict` and DuoAttention. The pools take the
-covered layers out of the inner cache, which a KV quantizer would store in its own buffers, so `kivi`, `kivi_fused`,
-`kv_fp8` and `kv_fp8_fused` are refused. Quest reads its pages by position in the full cache and is refused too, as
-are the trainable layer copies of `dmtd` and of `jump` and `early_exit` with `adaptation="full"`, which write the
-cache past the layers the pools hook. MInference changes only the prefill and composes:
+covered layers out of the inner cache. Over `kv_fp8` they hold its fp8 codes (fp8 bytes plus, under `scale="token"`,
+each entry's fp32 scale), and the kernel receives the decoded keys and values of the pools, so the pools take the fp8
+size. KIVI quantizes keys per channel over groups of tokens, which a pool of single entries cannot hold, and
+`kivi_fused` and `kv_fp8_fused` hand their own buffers to their kernels, so these three are refused. Quest reads its
+pages by position in the full cache and is refused too, as are the trainable layer copies of `dmtd` and of `jump`
+and `early_exit` with `adaptation="full"`, which write the cache past the layers the pools hook. MInference changes
+only the prefill and composes:
 
 ```python
 from economize.core.compatibility import incompatibility
-from economize.techniques.kv_quant import KIVIConfig
+from economize.techniques.kv_quant import FP8KVConfig, KIVIConfig
 from economize.techniques.minference import MInferenceConfig
 
 print(incompatibility(FusedKVEvictConfig(), KIVIConfig()))
-print(economize.compatible(FusedKVEvictConfig(), MInferenceConfig()))   # True
+print(economize.compatible(FusedKVEvictConfig(), FP8KVConfig(scale="token")))   # True
+print(economize.compatible(FusedKVEvictConfig(), MInferenceConfig()))           # True
 ```
 
 ## Serving

@@ -443,9 +443,19 @@ all lossy and training-free. Their shared code is `techniques/_kv` (the leading 
 discovery). Its `base.py` holds `KVCacheTechnique` (re-exported by `kv_quant` for old imports) with
 `make_wrapper(cache)`, `kv_stats(row)`, `cost_summary(result, row)` and `graph_safe = False`, and the helpers
 `check_positional` and `layer_indices`. A technique's `info.family` (`core/metadata.py`) is `Family.KV_QUANTIZATION`
-for `kivi` and `kv_fp8` and `Family.KV_EVICTION` for `kv_evict`; both families are exclusive, and the built-in
-techniques of the two families also exclude each other, because each stores the layers it covers in buffers of its
-own. A third-party technique joins these rules by declaring one of the families (or a new `Family` of its own).
+for `kivi` and `kv_fp8` and `Family.KV_EVICTION` for `kv_evict`; both families are exclusive. Eviction (`kv_evict`,
+`kv_evict_fused`, `duo_attention`) stores the layers it covers in buffers of its own and wraps the quantizing cache,
+so it never passes those layers' writes inward. It stores them through the inner wrapper's entry codec instead
+(`_kv/codec.py`: `EntryCodec` with `encode`, `decode` and `entry_bytes` per layer, `IdentityCodec`, and `codec_of(cache)`,
+which falls back to the identity). `CacheWrapper.entry_codec()` returns `None` by default; `FP8Cache` returns an
+`FP8EntryCodec` (`kv_quant/fp8.py`) whose codes are the fp8 bytes, followed under `scale="token"` by the entry's fp32
+scale as four bytes. A KV technique says through `KVCacheTechnique.encodes_entries(config)` whether its wrapper
+provides such a codec, and the eviction techniques refuse only the KV techniques that do not: `kivi` and
+`kivi_fused` (keys are quantized per channel over groups of tokens, so no entry has a code of its own),
+`kv_fp8_fused` (its kernel reads the fp8 pages it owns) and Quest (it reads by position). When a wrapper without a
+codec is still met at cache construction (an `FP8Cache` with `draft_only`), `kv_evict.technique.check_storable`
+raises a `ConfigError`. A third-party technique joins these rules by declaring one of the families (or a new
+`Family` of its own) and, for a quantizer, by returning an `EntryCodec` from its wrapper.
 `Technique.copies_layers_for(config)` says whether a configuration runs copies of base layers that write the cache
 (`jump`, `dmtd` and `early_exit` with `adaptation="full"`); the KV caches that hook the base layers refuse those
 configurations in `conflict`. `wrapper.py` holds `CacheWrapper`, `SlotStore`, `KVStats`, `RowStats`, `LayerBytes`, `find_wrapper`,
@@ -484,6 +494,8 @@ exact passes, with and without compression.
   registered attention kernel, over the same per-KV-head pools (`FusedEvictionCache` subclasses
   `CompactEvictionCache`): after the prompt pass a pool holds only the kept prompt entries and the generated ones.
 - `kv_fp8` stores raw `uint8` bytes in the inner cache and converts on every write and read (drafts included).
+  Under an eviction cache the evicted layers hold `FP8EntryCodec` codes in the eviction's own buffers, which are
+  decoded on every read exactly as the inner cache decodes its bytes; the pair is not graph-safe and decodes eagerly.
 - `kv_fp8_fused` subclasses it and returns fp8 views from `update()`, so attention receives the stored bytes. Its
   `validate` requires an attention kernel registered with `fp8_kv=True` (`economize.attention.accepts_fp8_kv`); the
   `"economize"` kernel decodes the bytes in registers and its fallback path (prefill, score taps) upcasts first.

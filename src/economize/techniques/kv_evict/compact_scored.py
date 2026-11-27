@@ -1,9 +1,10 @@
 """Physical storage for score-based eviction (H2O, SnapKV, PyramidKV): a pool of the kept entries per KV head.
 
 Score-based methods keep different entries in every KV head, so a covered layer's K/V live in a pool
-``[B, H_kv, C, D]`` that :class:`CompactEvictionCache` owns (the inner cache never allocates the layer). A label
-tensor ``[B, H_kv, C]`` records the logical slot (the position) of every pool column, ``-1`` for a hole. A pass
-appends its new K/V as ``Q`` columns behind the ``fill`` columns in use, and attention reads the first
+``[B, H_kv, C, D]`` that :class:`CompactEvictionCache` owns (the inner cache never allocates the layer), in
+the format of the eviction cache's :attr:`~.technique.EvictionCache.codec` (fp8 bytes and scales over a ``kv_fp8``
+cache). A label tensor ``[B, H_kv, C]`` records the logical slot (the position) of every pool column, ``-1`` for a
+hole. A pass appends its new K/V as ``Q`` columns behind the ``fill`` columns in use, and attention reads the first
 ``fill + Q`` columns, with the layer's mask gathered from the logical mask at the labels (per KV head, expanded to
 the query heads): a query sees exactly the entries the dense cache would show it, the ones its mask allows and the
 keep masks have not evicted.
@@ -75,10 +76,11 @@ class CompactEvictionCache(EvictionCache):
         return self.covers(layer_idx)
 
     def owned_buffers(self) -> dict[int, torch.Tensor]:
-        return {
-            layer: self.stand_in(keys.shape[0], keys.shape[1], self.num_slots, keys.shape[3], keys.dtype, keys.device)
-            for layer, keys in self.pool_keys.items()
-        }
+        stand_ins = {}
+        for layer, keys in self.pool_keys.items():
+            dim, dtype = self._stand_in_geometry(layer, keys)
+            stand_ins[layer] = self.stand_in(keys.shape[0], keys.shape[1], self.num_slots, dim, dtype, keys.device)
+        return stand_ins
 
     def has_layer(self, layer_idx: int) -> bool:
         return layer_idx in self.pool_keys or self.inner.has_layer(layer_idx)
@@ -213,7 +215,7 @@ class CompactEvictionCache(EvictionCache):
                 f"cache layer {layer_idx} was written without the kv_evict layer hook (compact storage needs it)"
             )
         key_states, value_states = self.transform_update(key_states, value_states, layer_idx)
-        return self._commit(layer_idx, key_states, value_states)
+        return self._decode(layer_idx, *self._commit(layer_idx, *self._encode(layer_idx, key_states, value_states)))
 
     def write(self, layer_idx: int, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
         if not self._owns(layer_idx):
@@ -221,12 +223,13 @@ class CompactEvictionCache(EvictionCache):
             return
         key_states, value_states = self.transform_update(key_states, value_states, layer_idx)
         self._plan(layer_idx, self._query_slots(), key_states.device)
-        self._commit(layer_idx, key_states, value_states)
+        self._commit(layer_idx, *self._encode(layer_idx, key_states, value_states))
 
     def _commit(
         self, layer_idx: int, key_states: torch.Tensor, value_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Write the planned pass into the pool and return the keys and values attention reads."""
+        """Write the planned pass's codes into the pool and return the codes of the keys and values attention
+        reads."""
         fresh = self._route.pop(layer_idx)
         if layer_idx not in self.pool_keys:
             if key_states.shape[0] != self.inner.batch_size:
@@ -271,10 +274,11 @@ class CompactEvictionCache(EvictionCache):
             raise KeyError(f"layer {layer_idx} has not written to the cache yet")
         rows = self._row_index(self.labels[layer_idx].device)
         out = []
-        for buffer in (self.pool_keys[layer_idx], self.pool_values[layer_idx]):
+        for buffer_kind, buffer in enumerate((self.pool_keys[layer_idx], self.pool_values[layer_idx])):
             labels = self.labels[layer_idx]
             if rows is not None:
                 buffer, labels = buffer.index_select(0, rows), labels.index_select(0, rows)
+            buffer = self.codec.decode(buffer, layer_idx, 0 if buffer_kind == 0 else 1)
             index = torch.where(labels >= 0, labels, torch.full_like(labels, self.num_slots))
             dense = buffer.new_zeros(buffer.shape[0], buffer.shape[1], self.num_slots + 1, buffer.shape[3])
             dense.scatter_(2, index[..., None].expand_as(buffer), buffer)

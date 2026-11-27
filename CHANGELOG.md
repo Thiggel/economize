@@ -13,6 +13,15 @@
   `backend_support` reports it as `untested`.
 - `SglangTechnique.verified`: an SGLang adapter written from SGLang's sources but never run there reports
   `untested` instead of `real`.
+- KV eviction combines with `kv_fp8` on the transformers runtime with real storage: `kv_evict` (streaming and the
+  score-based methods), `kv_evict_fused` and `duo_attention` wrap the fp8 cache and keep fp8 codes in their own
+  rings and pools (the fp8 bytes plus, under `scale="token"`, the entry's fp32 scale), decoded on every read as
+  `kv_fp8` decodes its bytes. The codec is an extension point: `EntryCodec`, `IdentityCodec` and `codec_of` in
+  `techniques/_kv/codec.py`, `CacheWrapper.entry_codec()`, and `KVCacheTechnique.encodes_entries(config)`, which
+  says whether a KV technique can be stored entry by entry under eviction. `kv_bytes` counts the kept entries at the
+  fp8 size. The pair decodes eagerly. KIVI, `kivi_fused` and `kv_fp8_fused` still refuse eviction: KIVI quantizes
+  keys per channel over groups of tokens, so no entry has a code of its own, and `kv_fp8_fused` hands its kernel the
+  fp8 pages it owns.
 
 ### Changed
 
@@ -25,7 +34,8 @@
 - `duo_attention` stores its streaming heads per head with the sink and recent window only (`DuoAttentionCache`);
   retrieval heads keep the full cache. Layers that mix both kinds attend over a transient dense copy of the layer.
 - `kivi_fused` keeps only the packed codes, like `kivi`, and no dense buffer.
-- Eviction and the KV quantizers refuse each other ("both store the cache's layers in buffers they own"). Eviction
+- Eviction and the KV quantizers that cannot be stored entry by entry (`kivi`, `kivi_fused`, `kv_fp8_fused`) refuse
+  each other; `kv_fp8` combines with eviction (see Added). Eviction
   is refused with Quest, with magicdec and triforce, on the draft path of `DraftWith`, with attention other than
   sdpa, eager or economize, and with techniques that copy layers; KIVI refuses eviction, Quest and layer copies.
 - New hook `Technique.copies_layers_for(config)`: True when a technique runs trainable copies of decoder layers

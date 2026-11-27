@@ -88,8 +88,10 @@ output with KIVI depends on the cycle length and on the acceptance. At `cycle_le
 ## Combining with other techniques
 
 KIVI is the model's one KV quantizer, so it refuses `kv_fp8`. It also refuses the eviction techniques (`kv_evict`,
-`kv_evict_fused`, `duo_attention`), since KIVI and eviction both store the covered layers in buffers they own and
-neither can store the other's entries. It composes with every drafter.
+`kv_evict_fused`, `duo_attention`). Eviction stores the layers it covers in buffers of its own, entry by entry, and
+over `kv_fp8` those buffers hold each entry's fp8 code. KIVI quantizes keys per channel over groups of tokens and
+keeps the newest tokens in a full-precision residual, so no single entry has a code of its own that eviction could
+move or drop. It composes with every drafter.
 
 ```python
 from economize.techniques.kv_evict import KVEvictConfig

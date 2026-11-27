@@ -13,7 +13,7 @@ from ...runtime import KVCache
 from .._kv import CacheWrapper
 from ..kv_evict.compact_scored import CompactEvictionCache
 from ..kv_evict.policies import EVICTION_METHODS
-from ..kv_evict.technique import KVEvictConfig, KVEvictTechnique
+from ..kv_evict.technique import KVEvictConfig, KVEvictTechnique, check_storable
 
 if TYPE_CHECKING:
     from ...arch import ArchAdapter
@@ -64,7 +64,8 @@ class FusedEvictionCache(CompactEvictionCache):
 
     After the prompt pass every covered layer holds, per row and KV head, only the kept prompt entries followed by
     the generated ones (the boundary after the prompt reallocates the pools to that size), so the decode kernel reads
-    ``kept + generated`` keys per head under a per-head mask, and the evicted prompt entries free their memory.
+    ``kept + generated`` keys per head under a per-head mask, and the evicted prompt entries free their memory. Over
+    a ``kv_fp8`` cache the pools hold fp8 codes, which the kernel gets decoded.
     """
 
 
@@ -79,15 +80,13 @@ class FusedKVEvictTechnique(KVEvictTechnique):
         saves=Saving.KV_MEMORY | Saving.LATENCY,
         lossless=False,
         excludes=(
-            Exclusion(Family.KV_QUANTIZATION, "both store the cache's layers in buffers they own"),
             Exclusion(Family.SPARSE_DECODE, "the sparse reads index the logical slots, which eviction compacts"),
         ),
     )
     config: FusedKVEvictConfig
 
     def make_wrapper(self, cache: KVCache) -> CacheWrapper:
-        if isinstance(cache, CacheWrapper):  # attach() refuses every recipe that gets here
-            raise ConfigError(f"{self.name}: another wrapper ({type(cache).__name__}) owns the cache buffers")
+        check_storable(self.name, cache)
         return FusedEvictionCache(cache, self)
 
     def describe(self) -> dict[str, object]:

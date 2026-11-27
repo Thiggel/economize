@@ -21,10 +21,16 @@ and a ring of the recent entries) keep one cut per row on the host and on the de
 boundary reads the device, and the wrapper is CUDA-graph safe. The byte accounting
 (:class:`~economize.techniques._kv.wrapper.RowStats`) counts the entries that remain stored.
 
-Eviction cannot run where its cache cannot own the stored entries: next to another KV-cache technique, over caches
-shared across layers, with trainable layer copies, on a draft path (the verifying model reads every entry; the
-drafters of :mod:`economize.techniques.sparse_kv_draft` read a sparse cache for drafts) or with an attention
-implementation other than ``"sdpa"``, ``"eager"`` and ``"economize"``. These raise :class:`~economize.ConfigError`.
+The stored entries take the format of the KV-cache technique the eviction cache wraps, if any: a quantizer that
+encodes entry by entry (``kv_fp8``, see :meth:`~economize.techniques._kv.KVCacheTechnique.encodes_entries`) provides
+its :class:`~economize.techniques._kv.EntryCodec`, and the owned buffers hold the codes (fp8 bytes and scales), which
+reads decode as that quantizer does.
+
+Eviction cannot run where its cache cannot own the stored entries: next to another KV-cache technique that does not
+encode entry by entry (``kivi``, ``kv_fp8_fused``, ``quest``, ...), over caches shared across layers, with trainable
+layer copies, on a draft path (the verifying model reads every entry; the drafters of
+:mod:`economize.techniques.sparse_kv_draft` read a sparse cache for drafts) or with an attention implementation
+other than ``"sdpa"``, ``"eager"`` and ``"economize"``. These raise :class:`~economize.ConfigError`.
 """
 
 from __future__ import annotations
@@ -44,7 +50,16 @@ from ...errors import ConfigError, UnsupportedModelError
 from ...runtime import KVCache, current_phase
 from ...runtime.transfer import device_tensor
 from ...validation import check_choice, check_layers, check_non_negative, check_options, check_positive
-from .._kv import CacheWrapper, KVCacheTechnique, SlotStore, check_positional, find_wrapper, innermost, layer_indices
+from .._kv import (
+    CacheWrapper,
+    KVCacheTechnique,
+    SlotStore,
+    check_positional,
+    codec_of,
+    find_wrapper,
+    innermost,
+    layer_indices,
+)
 from .policies import EVICTION_METHODS, EvictionMethod, PassInfo
 from .storage import EVICTION_STORAGES
 from .tap import AttentionTap
@@ -60,7 +75,10 @@ _PreHook = Callable[
 ]
 _PostHook = Callable[[nn.Module, tuple[object, ...], dict[str, object], object], None]
 
-__all__ = ["POOLINGS", "EvictionCache", "KVEvictConfig", "KVEvictTechnique", "PendingScores", "WindowEvictionCache"]
+__all__ = [
+    "POOLINGS", "EvictionCache", "KVEvictConfig", "KVEvictTechnique", "PendingScores", "WindowEvictionCache",
+    "check_storable",
+]
 
 POOLINGS = ("avg", "max")
 
@@ -208,7 +226,9 @@ class EvictionCache(CacheWrapper):
         evicted: Whether any entry was evicted yet.
 
     A concrete cache stores the kept entries and implements :meth:`attention_mask`; one whose attention reads keys
-    in another order than the logical slots maps the probabilities back in :meth:`_to_slots`.
+    in another order than the logical slots maps the probabilities back in :meth:`_to_slots`. It stores them in the
+    format of :attr:`codec` (:meth:`_encode`, :meth:`_decode`): the :class:`~economize.techniques._kv.EntryCodec`
+    of the quantizing wrapper it wraps, or the states as written.
     """
 
     def __init__(self, inner: KVCache, owner: KVEvictTechnique) -> None:
@@ -226,6 +246,27 @@ class EvictionCache(CacheWrapper):
         # prompt ends, both float64 on the CPU, so that the accounting of later passes needs no device reads.
         self._prompt_kept: dict[int, torch.Tensor] = {}
         self._prompt_ends: torch.Tensor | None = None
+        self.codec = codec_of(inner)  # the format of the entries the cache stores itself
+        self._entry: dict[int, tuple[int, torch.dtype]] = {}  # layer -> head size and dtype the layer writes
+
+    # ---- storage format ----------------------------------------------------------------------------------------
+    def _encode(self, layer_idx: int, key_states: torch.Tensor,
+                value_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The codes of new K/V of layer ``layer_idx`` in the :attr:`codec`'s format."""
+        self._entry.setdefault(layer_idx, (key_states.shape[-1], key_states.dtype))
+        return self.codec.encode(key_states, layer_idx, 0), self.codec.encode(value_states, layer_idx, 1)
+
+    def _decode(self, layer_idx: int, keys: torch.Tensor, values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The K/V that the codes ``keys`` and ``values`` of layer ``layer_idx`` stand for."""
+        return self.codec.decode(keys, layer_idx, 0), self.codec.decode(values, layer_idx, 1)
+
+    def _stand_in_geometry(self, layer_idx: int, codes: torch.Tensor) -> tuple[int, torch.dtype]:
+        """Head size and dtype of the K/V of layer ``layer_idx``, whose stored codes are like ``codes``."""
+        return self._entry.get(layer_idx, (codes.shape[-1], codes.dtype))
+
+    def _entry_bytes(self, layer_idx: int, keys: torch.Tensor) -> float:
+        """Stored bytes of one key (or value) of layer ``layer_idx``, whose stand-in buffer is ``keys``."""
+        return self.codec.entry_bytes(layer_idx, keys.shape[3], keys.dtype)
 
     # ---- writes ------------------------------------------------------------------------------------------------
     def transform_update(
@@ -335,10 +376,10 @@ class EvictionCache(CacheWrapper):
         if prompt is not None and ends is not None and bool(((committed == 0) | (committed >= ends)).all()):
             # every entry after the prompt is kept (the method selected once); padding rows are not accounted
             kept = prompt + keep.shape[1] * (committed - ends).clamp(min=0)
-            return kept * 2.0 * keys.shape[3] * keys.element_size(), whole
+            return kept * 2.0 * self._entry_bytes(layer_idx, keys), whole
         below = torch.arange(keep.shape[-1], device=keep.device) < committed.to(keep.device)[:, None]
         kept = (keep & below[:, None, :]).sum((1, 2)).cpu().double()
-        return kept * 2.0 * keys.shape[3] * keys.element_size(), whole
+        return kept * 2.0 * self._entry_bytes(layer_idx, keys), whole
 
     # ---- what attention sees -----------------------------------------------------------------------------------
     def kept(self, layer_idx: int) -> torch.Tensor | None:
@@ -538,7 +579,8 @@ class WindowEvictionCache(EvictionCache):
         self, layer_idx: int, keys: torch.Tensor, committed: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         whole = self.dense_bytes(keys, committed)
-        return self.dense_bytes(keys, committed - self._hidden_counts(committed)), whole
+        stored = (committed - self._hidden_counts(committed)) * 2.0 * keys.shape[1] * self._entry_bytes(layer_idx, keys)
+        return stored, whole
 
     def kept(self, layer_idx: int) -> torch.Tensor | None:
         buffers = self.positional_buffers()
@@ -585,7 +627,6 @@ class KVEvictTechnique(KVCacheTechnique):
         saves=Saving.KV_MEMORY | Saving.COMPUTE,
         lossless=False,
         excludes=(
-            Exclusion(Family.KV_QUANTIZATION, "both store the cache's layers in buffers they own"),
             Exclusion(Family.SPARSE_DECODE, "the sparse reads index the logical slots, which eviction compacts"),
         ),
     )
@@ -606,9 +647,10 @@ class KVEvictTechnique(KVCacheTechnique):
         cls, config: TechniqueConfig | None, other: type[Technique], other_config: TechniqueConfig | None
     ) -> str | None:
         reason = super().conflict(config, other, other_config)
-        if reason is None and issubclass(other, KVCacheTechnique):
+        if reason is None and issubclass(other, KVCacheTechnique) and not other.encodes_entries(other_config):
             reason = (
-                f"{cls.name} stores only the kept entries in buffers it owns, and {other.name} wraps the same cache"
+                f"{cls.name} stores only the kept entries in buffers it owns, and {other.name} wraps the same cache "
+                f"in a format it cannot apply entry by entry"
             )
         if reason is None and other.copies_layers_for(other_config):
             reason = (
@@ -618,8 +660,7 @@ class KVEvictTechnique(KVCacheTechnique):
         return reason
 
     def make_wrapper(self, cache: KVCache) -> CacheWrapper:
-        if isinstance(cache, CacheWrapper):  # attach() refuses every recipe that gets here
-            raise ConfigError(f"{self.name}: another wrapper ({type(cache).__name__}) owns the cache buffers")
+        check_storable(self.name, cache)
         return EVICTION_STORAGES.get(self.storage).factory(cache, self)
 
     def query_group(self, cache_layer: int) -> int:
@@ -635,7 +676,10 @@ class KVEvictTechnique(KVCacheTechnique):
 
     def _storage_blocker(self, adapter: ArchAdapter, context: AttachContext) -> str | None:
         """Why the cache cannot own the stored entries on this model and recipe (``None`` if it can)."""
-        others = [t.name for t in context.techniques if t is not self and isinstance(t, KVCacheTechnique)]
+        others = [
+            t.name for t in context.techniques
+            if t is not self and isinstance(t, KVCacheTechnique) and not type(t).encodes_entries(t.config)
+        ]
         if others:
             return f"another KV-cache technique ({', '.join(others)}) wraps the same cache"
         if adapter.attn_implementation not in self.attention_implementations():
@@ -674,6 +718,20 @@ class KVEvictTechnique(KVCacheTechnique):
     def describe(self) -> dict[str, object]:
         """The effective eviction budget."""
         return self.method.describe()
+
+
+def check_storable(name: str, cache: KVCache) -> None:
+    """Refuse to store layers of ``cache`` in buffers of their own when ``cache`` is a wrapper that provides no
+    :class:`~economize.techniques._kv.EntryCodec` (its format would be bypassed).
+
+    Raises:
+        ConfigError: ``cache`` is such a wrapper (the conflict checks at attach refuse every recipe that gets here).
+    """
+    if isinstance(cache, CacheWrapper) and cache.entry_codec() is None:
+        raise ConfigError(
+            f"{name}: another wrapper ({type(cache).__name__}) owns the cache buffers in a format that cannot be "
+            f"applied entry by entry"
+        )
 
 
 def _capturing(mask: torch.Tensor) -> bool:
