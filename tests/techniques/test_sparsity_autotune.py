@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from economize.runtime import phase
 from economize.techniques.prune import token_batches
@@ -20,6 +21,8 @@ from economize.techniques.sparsity import (
     install_teal,
     triton_autotune,
 )
+from economize.techniques.sparsity.model import teal_modules
+from economize.techniques.sparsity.sparsify import sparsify_tokens
 from economize.techniques.sparsity.teal_gemv import MAX_ROWS, GemvConfig, triton_available
 from reference_backends import ReferenceTealBackend
 
@@ -96,7 +99,15 @@ def test_installed_map_matches_the_reference(rows: int) -> None:
 
 @pytest.mark.gpu
 @needs_gpu
-def test_tiny_model_logits_match_the_reference(tiny2, adapter_of, calib, held_out) -> None:
+def test_tiny_model_matches_the_reference(tiny2, adapter_of, calib, held_out) -> None:
+    """Logits of short calls equal the masked dense reference; on the 48-row prefill every map's kernel output
+    equals the masked dense product of the input that map received.
+
+    The prefill runs the kernel on blocks of 16 rows with split-K partial sums, which round differently from the
+    dense matmul. In this random 2-layer model a relative perturbation of 1e-3 of one layer's output already moves
+    the reference logits by about 3e-2 (inputs near a threshold flip in or out of the mask), so the prefill is
+    compared per map on identical inputs.
+    """
     clear_tuning_cache()
     adapter = adapter_of(tiny2)
     config = TealConfig(sparsity=0.5, allocation="uniform", prefill="all")
@@ -105,15 +116,40 @@ def test_tiny_model_logits_match_the_reference(tiny2, adapter_of, calib, held_ou
     adapter = adapter_of(model)
     ids = held_out.cuda()
     calls = {"step": ids[:, :1], "verify": ids[:1, :9], "prefill": ids}
+    maps = {key: m for key, m in teal_modules(adapter, config).items() if float(thresholds[key]) > 0}
     logits = {}
+    errors: dict[str, list[float]] = {}
+    per_call: list[float] = []
     for backend in ("reference", "triton_autotune"):
         installed, _ = install_teal(adapter, thresholds, replace(config, backend=backend))
+        hooks = []
+        if backend == "triton_autotune":
+            for key, module in maps.items():
+                t = torch.tensor(float(thresholds[key]), dtype=torch.float32, device="cuda")
+
+                def check(module: nn.Module, args: tuple[Tensor, ...], out: Tensor, t: Tensor = t) -> None:
+                    reference = F.linear(sparsify_tokens(args[0], t, config.policy), module.weight, module.bias)
+                    per_call.append(_relative_error(out, reference))
+
+                hooks.append(module.register_forward_hook(check))
         try:
-            logits[backend] = {name: model(x).logits.float() for name, x in calls.items()}
+            with torch.no_grad():
+                logits[backend] = {}
+                for call, x in calls.items():
+                    logits[backend][call] = model(x).logits.float()
+                    if per_call:
+                        errors[call] = per_call.copy()
+                        per_call.clear()
         finally:
+            for hook in hooks:
+                hook.remove()
             installed.remove()
-    for name in calls:
+    for name in ("step", "verify"):
         reference, out = logits["reference"][name], logits["triton_autotune"][name]
         assert _relative_error(out, reference) < 2e-2, name
         assert (out.argmax(-1) == reference.argmax(-1)).float().mean() > 0.95, name
+    assert set(errors) == set(calls)
+    for name, per_map in errors.items():
+        assert len(per_map) == len(maps), name
+        assert max(per_map) < 1e-2, (name, max(per_map))
     clear_tuning_cache()
