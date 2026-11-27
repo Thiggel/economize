@@ -90,6 +90,8 @@
   refused when the config is built. `kernel="auto"` times cuSPARSELt against CUTLASS and keeps the faster one.
 - `ExportBuilder.densify()`. No exporter or serving layer writes dequantized, masked or multiplied-out weights in
   place of the compressed ones.
+- The `DENSIFIED` support level of the vLLM and SGLang adapters (a technique served with its weights multiplied
+  out, reported as simulated). No adapter used it: a serving engine runs a technique in its own format or refuses it.
 
 ## 0.7.1 (2026-11-25)
 

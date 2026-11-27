@@ -81,9 +81,8 @@ class SglangTechnique:
     support: ClassVar[Support] = Support.UNSUPPORTED
     #: What SGLang does with the technique, or why it cannot serve it.
     reason: ClassVar[str] = ""
-    #: For an adapter that serves the technique without realizing (all of) its saving although its level is not
-    #: ``DENSIFIED``, what is not realized (:func:`economize.backend_support` then reports the SGLang path as
-    #: simulated). ``DENSIFIED`` adapters need not set it.
+    #: For an adapter that serves the technique without realizing (all of) its saving, what is not realized
+    #: (:func:`economize.backend_support` then reports the SGLang path as simulated). No shipped adapter sets it.
     simulation: ClassVar[Simulation | None] = None
     #: ``False`` for a path written from SGLang's documented format that economize has not run on SGLang
     #: (:func:`economize.backend_support` then reports it as untested instead of real).

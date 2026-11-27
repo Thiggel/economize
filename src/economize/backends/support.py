@@ -6,9 +6,6 @@ whether the engine serves the technique and how. :func:`serving_support` turns t
 
 * no adapter, or level ``UNSUPPORTED``: :attr:`~SupportStatus.UNSUPPORTED`, with the adapter's reason (its
   ``reason_of`` for the configuration when it defines one, else its ``reason``);
-* level ``DENSIFIED``: :attr:`~SupportStatus.SIMULATED`; the engine runs the technique's weights multiplied out, so
-  none of the technique's savings (:attr:`~economize.TechniqueInfo.saves`) is realized (no shipped weight adapter
-  uses this level: they serve a technique in its own format or refuse it);
 * an adapter that declares a ``simulation`` (or returns one from ``simulation_of`` for the configuration):
   :attr:`~SupportStatus.SIMULATED` with it;
 * an adapter with ``verified = False`` (a path economize writes from the engine's documented format but has not run
@@ -95,7 +92,7 @@ def adapter_support(
     reason : str
         The adapter's reason (the refusal for ``UNSUPPORTED``).
     simulation : Simulation, optional
-        What a non-densified adapter does not realize.
+        What the adapter does not realize of the technique's savings.
 
     Returns
     -------
@@ -104,6 +101,4 @@ def adapter_support(
     """
     if level is Support.UNSUPPORTED:
         return BackendSupport(SupportStatus.UNSUPPORTED, reason)
-    if level is Support.DENSIFIED:
-        simulation = Simulation(technique.info.saves, f"{engine} serves its dense equivalent")
     return BackendSupport.of(simulation.within(technique.info.saves) if simulation else None, reason)

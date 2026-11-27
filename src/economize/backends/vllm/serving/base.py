@@ -126,14 +126,11 @@ class Support(enum.Enum):
 
     ``NATIVE``: vLLM's own model, kernels and config run it after an export (class A of docs/VLLM_BACKEND.md).
     ``PLUGIN``: economize's vLLM plugin adds the missing model or proposer (class B, implemented).
-    ``DENSIFIED``: served with vLLM's dense kernels after the technique is multiplied out (factored or sparse
-    weights): the outputs equal the HF runtime's, the technique's speedup and memory saving are lost.
     ``UNSUPPORTED``: no vLLM path yet (class B not implemented, or class C); :meth:`VllmTechnique.check` raises.
     """
 
     NATIVE = "native"
     PLUGIN = "plugin"
-    DENSIFIED = "densified"
     UNSUPPORTED = "unsupported"
 
 
@@ -157,9 +154,9 @@ class VllmTechnique:
         support: How far vLLM serves it.
         reason: For ``UNSUPPORTED``, why, and what a vLLM version needs (shown in the error); for the others, what
             vLLM runs.
-        simulation: For an adapter that serves the technique without realizing (all of) its saving although its
-            level is not ``DENSIFIED``, what is not realized (:func:`economize.backend_support` then reports the
-            vLLM path as simulated). ``DENSIFIED`` adapters need not set it.
+        simulation: For an adapter that serves the technique without realizing (all of) its saving, what is not
+            realized (:func:`economize.backend_support` then reports the vLLM path as simulated). No shipped
+            adapter sets it.
     """
 
     technique: ClassVar[str] = ""
