@@ -2,9 +2,10 @@
 
 Every entry turns a dense weight that satisfies the 2:4 pattern into the ``torch.sparse`` semi-structured tensor
 ``nn.Linear`` should hold (cuSPARSELt or CUTLASS sparse tensor cores), which keeps half the values plus metadata. The
-sparse kernels are not uniformly faster than the dense GEMM. On an A100 at 1-8 decode tokens and Gemma-4-31B shapes
-the cuSPARSELt GEMM runs the wide MLP up/gate maps (21504 x 5376) about 1.4-1.6x faster than dense, and the attention
-maps and the down map 0.4-0.8x as fast. ``"auto"`` times both sparse kernels on the shape of each weight at decode
+sparse kernels are often slower than the dense GEMM. On an A100 80GB PCIe (torch 2.13, CUDA 13) at 1-8 decode tokens
+and Gemma-4-31B shapes, CUTLASS runs the MLP up/gate maps (21504 x 5376) 0.75-0.94x as fast as dense, the down map
+0.46-0.53x and the attention maps 0.3-0.4x, and cuSPARSELt 0.06-0.18x; there the saving is the halved weight memory,
+not time. ``"auto"`` times both sparse kernels on the shape of each weight at decode
 token counts and keeps the faster one; every weight stays sparse (a masked dense weight is never kept, since it would
 hold the zeros at full memory and cost)::
 

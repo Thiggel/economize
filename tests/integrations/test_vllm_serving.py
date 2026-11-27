@@ -440,6 +440,24 @@ def test_fp8_cache_with_a_plugin_drafter_picks_triton_attention(engine: dict[str
     assert ("--attention-config" in plan.serve_args()) == ("jump" in techniques and "kv_cache_dtype" in engine)
 
 
+def test_fp8_cache_below_sm89_keeps_vllms_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Triton reads no fp8 cache below sm89, so the plan leaves the choice to vLLM there."""
+    monkeypatch.setattr(serving.base, "triton_reads_fp8", lambda: False)
+    plan = VllmPlan(model="m", engine={"kv_cache_dtype": "fp8_e4m3"}, speculative=SPEC,
+                    techniques={"kv_fp8": "native", "jump": "plugin"})
+    assert "attention_config" not in plan.llm_kwargs()
+
+
+def test_triton_fp8_cache_below_sm89_is_refused(tiny_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                ) -> None:
+    """Per-token-head fp8 scales need Triton attention, which reads no fp8 cache below sm89."""
+    monkeypatch.setattr(serving.base, "triton_reads_fp8", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (8, 0))
+    model = economize.apply(_base(tiny_dir), FP8KVConfig(scale="token"))
+    with pytest.raises(UnsupportedBackendError, match=r"fp8 KV cache only on GPUs of compute capability 8\.9"):
+        to_vllm(model, tmp_path / "out")
+
+
 def test_config_edits_leave_the_model_unchanged(tiny_dir: Path, tmp_path: Path) -> None:
     base = _base(tiny_dir)
     builder = serving.PlanBuilder(base, tmp_path)

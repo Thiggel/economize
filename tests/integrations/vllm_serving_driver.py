@@ -463,6 +463,10 @@ def _kv_pages(model: Any) -> list[list[Any]]:
 #: Recipes whose modules hold CUDA kernel weights that cannot move to the CPU.
 GPU_ONLY_RECIPES = {"quant_marlin_int4", "quant_machete_int4"}
 
+#: Recipes whose model only exports (compressed-tensors refuses a forward), with the recipe that quantizes the same
+#: way (same method, grid and groups) on a kernel economize runs: ``--hf`` decodes that one as the reference.
+HF_REFERENCE = {"quant_ct_int4": "quant_marlin_int4"}
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -500,10 +504,15 @@ def main() -> None:
     model = _recipes()[args.recipe](base, tokenizer, args)
     result: dict[str, Any] = {"recipe": args.recipe, "dtype": args.dtype}
     if args.hf:
+        reference = HF_REFERENCE.get(args.recipe)
+        hf_model = model if reference is None else _recipes()[reference](
+            transformers.AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).eval(), tokenizer, args)
         if torch.cuda.is_available():
-            model.to("cuda")
-        result["hf_ids"], result["hf_first_logprob"] = _hf_greedy(model, tokenizer, args.max_tokens)
-        if args.recipe not in GPU_ONLY_RECIPES:
+            hf_model.to("cuda")
+        result["hf_ids"], result["hf_first_logprob"] = _hf_greedy(hf_model, tokenizer, args.max_tokens)
+        if reference is not None:
+            del hf_model
+        elif args.recipe not in GPU_ONLY_RECIPES:
             model.to("cpu")
         torch.cuda.empty_cache()
     workdir = Path(args.workdir or Path(args.out).with_suffix(""))

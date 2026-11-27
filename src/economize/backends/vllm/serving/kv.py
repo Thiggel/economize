@@ -29,7 +29,7 @@ from torch import nn
 
 from ....core.technique import Technique
 from ...exporters import UnsupportedBackendError
-from .base import PlanBuilder, Role, Support, VllmTechnique, register_vllm_technique
+from .base import TRITON_ATTENTION, PlanBuilder, Role, Support, VllmTechnique, register_vllm_technique
 
 if TYPE_CHECKING:
     from ....techniques.kv_quant.fp8 import FP8KVConfig, FP8KVTechnique
@@ -54,8 +54,9 @@ KV_CACHE_SCHEME: dict[str, object] = {
 }
 
 #: The attention backends that read a ``fp8_per_token_head`` cache: vLLM's Triton attention, and economize's
-#: StreamingLLM backend (``CUSTOM``), which is Triton attention with another mask.
-TOKEN_SCALE_ATTENTION: tuple[str, ...] = ("TRITON_ATTN", "CUSTOM")
+#: StreamingLLM backend (``CUSTOM``), which is Triton attention with another mask. Both need
+#: :data:`~economize.backends.vllm.serving.base.TRITON_FP8_CAPABILITY` (the plan refuses older GPUs).
+TOKEN_SCALE_ATTENTION: tuple[str, ...] = TRITON_ATTENTION
 
 #: A compressed-tensors ``quantization_config`` that quantizes only the KV cache (no linear layer is quantized).
 _KV_ONLY_CONFIG: dict[str, object] = {

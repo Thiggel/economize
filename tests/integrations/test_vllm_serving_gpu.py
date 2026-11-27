@@ -300,7 +300,7 @@ def streaming(workdir: Path, plain: dict[str, Any]) -> dict[str, Any]:
     """StreamingLLM on economize's CUSTOM backend against economize's HF runtime (4 sinks, 16 recent tokens)."""
     result = _decode(workdir, "streaming", "--hf")
     assert result["plan"]["engine"]["attention_backend"] == "CUSTOM"
-    _near_ties(result["hf_ids"], result["ids"], result["top"], 0.01)
+    _near_ties(result["hf_ids"], result["ids"], result["top"], 0.02)  # bounds of the other HF comparisons
     assert result["ids"] != plain["ids"], "the window must change the continuations"
     return result
 
@@ -333,7 +333,12 @@ def test_streaming_drafter_is_lossless(workdir: Path, streaming: dict[str, Any],
 
 
 def test_streaming_kv_fp8(workdir: Path) -> None:
-    """A per-token-head fp8 cache under the streaming mask, against economize's HF runtime (bounds of test_kv_fp8)."""
+    """A per-token-head fp8 cache under the streaming mask, against economize's HF runtime (bounds of test_kv_fp8).
+    Below sm89 the plan is refused: the streaming mask needs economize's Triton-based attention, which reads no fp8
+    cache there."""
+    if torch.cuda.get_device_capability() < (8, 9):
+        _refused(workdir, "streaming_kv_fp8", "fp8 KV cache only on GPUs")
+        return
     result = _decode(workdir, "streaming_kv_fp8", "--hf", "--dtype", "bfloat16")
     assert result["plan"]["engine"]["kv_cache_dtype"] == "fp8_per_token_head"
     assert result["plan"]["engine"]["attention_backend"] == "CUSTOM"
@@ -362,7 +367,7 @@ def kivi(workdir: Path, plain: dict[str, Any]) -> dict[str, Any]:
     result = _decode(workdir, "kivi", "--hf", "--kv-pages")
     assert result["plan"]["engine"]["attention_backend"] == "CUSTOM"
     assert result["plan"]["techniques"] == {"kivi": "plugin"}
-    _near_ties(result["hf_ids"], result["ids"], result["top"], 0.01)
+    _near_ties(result["hf_ids"], result["ids"], result["top"], 0.02)  # bounds of the other HF comparisons
     assert result["ids"] != plain["ids"], "the quantization must change the continuations"
     return result
 

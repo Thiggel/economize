@@ -90,8 +90,20 @@ PLAN_FILE = "economize_vllm.json"
 
 _log = logging.getLogger(__name__)
 
+
+def triton_reads_fp8() -> bool:
+    """Whether this host's GPU runs Triton attention over an fp8 KV cache (:data:`TRITON_FP8_CAPABILITY`).
+
+    True without a GPU: the plan is then written for a serving host whose GPU is unknown here.
+    """
+    return not torch.cuda.is_available() or torch.cuda.get_device_capability() >= TRITON_FP8_CAPABILITY
+
 #: Attention backend chosen for an fp8 KV cache with a plugin drafter (see :meth:`VllmPlan.llm_kwargs`).
 FP8_DRAFT_ATTENTION = "TRITON_ATTN"
+#: The attention backends built on vLLM's Triton attention: Triton itself and economize's ``CUSTOM`` backend.
+TRITON_ATTENTION: tuple[str, ...] = ("TRITON_ATTN", "CUSTOM")
+#: The compute capability from which Triton reads an fp8 KV cache (native ``fp8e4nv``; vLLM refuses below it).
+TRITON_FP8_CAPABILITY = (8, 9)
 #: Environment variable that selects vLLM's model runner.
 V2_RUNNER_ENV = "VLLM_USE_V2_MODEL_RUNNER"
 #: ``speculative_config`` methods vLLM 0.30's V2 model runner refuses
@@ -511,6 +523,8 @@ class VllmPlan:
             return False  # a token-level proposer runs no draft forward
         if not str(kwargs.get("kv_cache_dtype") or "auto").startswith("fp8"):
             return False
+        if not triton_reads_fp8():
+            return False  # vLLM's own choice (FlashInfer, piecewise graphs) is the only one that runs here
         attention = kwargs.get("attention_config")
         named = attention.get("backend") if isinstance(attention, Mapping) else getattr(attention, "backend", None)
         return named is None and kwargs.get("attention_backend") is None
@@ -641,6 +655,13 @@ def _build(model: EfficientModel, out_dir: Path | None, num_speculative_tokens: 
     backend = builder.resolve_attention()
     if backend is not None:
         builder.set_engine("attention_backend", backend, owner=", ".join(builder.attention))
+        fp8 = str(builder.engine.get("kv_cache_dtype") or "auto").startswith("fp8")
+        if fp8 and backend in TRITON_ATTENTION and not triton_reads_fp8():
+            raise UnsupportedBackendError(
+                f"the {backend} attention backend (required by {', '.join(builder.attention)}) reads an fp8 KV "
+                f"cache only on GPUs of compute capability {TRITON_FP8_CAPABILITY[0]}.{TRITON_FP8_CAPABILITY[1]} or "
+                f"newer (this one is {'.'.join(map(str, torch.cuda.get_device_capability()))}): drop the fp8 cache "
+                "or serve on an L40, H100 or newer GPU")
     return builder, steps
 
 
