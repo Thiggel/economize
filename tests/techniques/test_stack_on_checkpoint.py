@@ -64,7 +64,7 @@ def test_a_trained_full_copy_drafter_stacks_with_a_weight_transform(weights, tmp
     _assert_lossless(model)
 
 
-@pytest.mark.parametrize("stacked", [CatsConfig(sparsity=0.5, backend="dense"),
+@pytest.mark.parametrize("stacked", [CatsConfig(sparsity=0.5, backend="reference"),
                                      WidthPruneConfig(method="flap", sparsity=0.4)], ids=["cats", "flap"])
 def test_a_calibrated_technique_without_saved_state_is_fitted_at_attach(stacked, tmp_path: Path, calib) -> None:
     saved = _saved_jump(tmp_path)

@@ -1,4 +1,4 @@
-"""The ``"triton_autotune"`` TEAL backend: registration, tuning cache, and outputs equal to the ``"dense"`` backend."""
+"""The ``"triton_autotune"`` TEAL backend: registration, tuning cache, outputs equal to the masked dense reference."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from economize.techniques.prune import token_batches
 from economize.techniques.sparsity import (
     TEAL_BACKENDS,
     AutotuneTritonBackend,
-    DenseBackend,
     TealConfig,
     TritonBackend,
     calibrate_teal,
@@ -22,6 +21,7 @@ from economize.techniques.sparsity import (
     triton_autotune,
 )
 from economize.techniques.sparsity.teal_gemv import MAX_ROWS, GemvConfig, triton_available
+from reference_backends import ReferenceTealBackend
 
 
 class _SmallGrid(AutotuneTritonBackend):
@@ -61,7 +61,7 @@ def test_tuning_is_cached_per_shape() -> None:
     w = torch.randn(2048, 1024, device="cuda", dtype=torch.bfloat16)
     tuning = backend.tune(w)
     assert tuning.one_row.block_k == 128 and tuning.one_row_speedup > 0
-    assert (tuning.many_rows is None) == (tuning.many_rows_speedup <= 1.0)
+    assert tuning.many_rows.block_k == 32 and tuning.many_rows_speedup > 0
     assert backend.tune(torch.randn_like(w)) is tuning
     assert len(triton_autotune._CACHE) == 1
     clear_tuning_cache()
@@ -71,13 +71,13 @@ def test_tuning_is_cached_per_shape() -> None:
 @pytest.mark.gpu
 @needs_gpu
 @pytest.mark.parametrize("rows", [1, 2, 9, 16, 64])
-def test_installed_map_matches_dense_backend(rows: int) -> None:
+def test_installed_map_matches_the_reference(rows: int) -> None:
     clear_tuning_cache()
     torch.manual_seed(0)
     linear = nn.Linear(2048, 5376).to("cuda", torch.bfloat16)
     x = torch.randn(1, rows, 2048, device="cuda", dtype=torch.bfloat16)
     t = torch.quantile(x.float().abs().flatten(), 0.5).reshape(()).contiguous()
-    dense = DenseBackend().install({"map": linear}, {"map": t}, "all")
+    dense = ReferenceTealBackend().install({"map": linear}, {"map": t}, "all")
     with phase("decode"):
         reference = linear(x)
     dense.remove()
@@ -96,7 +96,7 @@ def test_installed_map_matches_dense_backend(rows: int) -> None:
 
 @pytest.mark.gpu
 @needs_gpu
-def test_tiny_model_logits_match_dense_backend(tiny2, adapter_of, calib, held_out) -> None:
+def test_tiny_model_logits_match_the_reference(tiny2, adapter_of, calib, held_out) -> None:
     clear_tuning_cache()
     adapter = adapter_of(tiny2)
     config = TealConfig(sparsity=0.5, allocation="uniform", prefill="all")
@@ -106,14 +106,14 @@ def test_tiny_model_logits_match_dense_backend(tiny2, adapter_of, calib, held_ou
     ids = held_out.cuda()
     calls = {"step": ids[:, :1], "verify": ids[:1, :9], "prefill": ids}
     logits = {}
-    for backend in ("dense", "triton_autotune"):
+    for backend in ("reference", "triton_autotune"):
         installed, _ = install_teal(adapter, thresholds, replace(config, backend=backend))
         try:
             logits[backend] = {name: model(x).logits.float() for name, x in calls.items()}
         finally:
             installed.remove()
     for name in calls:
-        reference, out = logits["dense"][name], logits["triton_autotune"][name]
+        reference, out = logits["reference"][name], logits["triton_autotune"][name]
         assert _relative_error(out, reference) < 2e-2, name
         assert (out.argmax(-1) == reference.argmax(-1)).float().mean() > 0.95, name
     clear_tuning_cache()

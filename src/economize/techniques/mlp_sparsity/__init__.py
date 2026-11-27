@@ -3,25 +3,21 @@
 Both techniques skip FFN channels of a gated MLP ``down(act(gate(x)) * up(x))`` per token. CATS drops the channels
 whose gate activation is below a calibrated threshold; Deja Vu computes the channels a trained low-rank predictor
 scores highest. The default ``auto`` backend reads only the kept weight rows of the up (and gate) maps
-(:func:`.kernel.row_masked_gemv`) and the kept weight columns of the down map (TEAL's column-sparse GEMV) for calls
-of up to 16 rows on 16-bit CUDA weights with launch parameters timed on the device (:mod:`.autotune`), and refuses a
-model the kernels cannot serve; ``triton`` runs the same kernels with heuristic launch parameters and a dense
-fallback; the ``dense`` backend masks around the unchanged dense maps (the numerical reference on any device,
-declared as a simulation).
+(:func:`.kernel.row_masked_gemv`) and the kept weight columns of the down map (TEAL's column-sparse GEMV) on 16-bit
+CUDA weights with launch parameters timed on the device (:mod:`.autotune`); ``triton`` runs the same kernels with
+heuristic launch parameters. Both refuse, at attach time, a model the kernels cannot serve (a CPU, float32 or
+quantized weight): the techniques have no dense stand-in that would only mask the channels.
 """
 
 from .auto_backend import AutoMlpBackend
 from .autotune import RowTuner, RowTuning, clear_row_tuning_cache
 from .backends import (
     MLP_SPARSITY_BACKENDS,
-    DenseMlpBackend,
-    DenseOps,
     KernelPlan,
     MlpOps,
     MlpSparsityBackend,
     TritonMlpBackend,
     TritonOps,
-    fallback_simulation,
 )
 from .cats import CatsTechnique, GateMagnitudeObserver, calibrate_cats, cats_mlp
 from .config import PREDICTOR_DTYPES, PREDICTOR_INPUTS, CatsConfig, DejaVuConfig, MlpSparsityConfig
@@ -47,8 +43,6 @@ __all__ = [
     "DejaVuConfig",
     "DejaVuObjective",
     "DejaVuTechnique",
-    "DenseMlpBackend",
-    "DenseOps",
     "GateMagnitudeObserver",
     "GatedMlp",
     "KernelPlan",
@@ -70,7 +64,6 @@ __all__ = [
     "dejavu_labels",
     "dejavu_mlp",
     "dense_first_half",
-    "fallback_simulation",
     "ffn_width",
     "fit_predictor",
     "gated_mlps",

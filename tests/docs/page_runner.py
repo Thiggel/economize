@@ -13,7 +13,9 @@ and are invisible on the rendered page:
 The rewrites change sizes and devices, never an economize call, with one exception: the defaults of ``quant``,
 ``draft_quant``, ``prune``, ``teal``, ``cats`` and ``dejavu`` need GPU kernels (int4 GEMMs, 2:4 sparse tensor cores,
 sparse Triton GEMVs), so the CPU run swaps them for the dense references of the test suite (``backend="reference"``
-from ``tests/references.py``, :class:`MaskedPruneConfig`, ``backend="dense"``), which compute the same numbers.
+from ``tests/references.py`` and ``tests/reference_backends.py``, :class:`MaskedPruneConfig`), which compute the same
+numbers. Since those references only simulate their saving, :func:`run_page` also lifts the
+refusal of ``DraftWith`` to hold a simulated technique while a page runs.
 """
 
 from __future__ import annotations
@@ -73,8 +75,8 @@ SUBSTITUTIONS: list[tuple[str, str]] = [
     (r"\[:32768\]", "[:4096]"),
     (r"Qwen/Qwen2\.5-7B-Instruct", "Qwen/Qwen2.5-0.5B"),
     (r"Qwen/Qwen2\.5-7B", "Qwen/Qwen2.5-0.5B-Instruct"),
-    # The default sparse kernels need CUDA; on a CPU the pages run the masked dense reference (same numbers).
-    (r"\b(TealConfig|CatsConfig|DejaVuConfig)\((?!.*backend=)", r'\1(backend="dense", '),
+    # The sparse kernels need CUDA; on a CPU the pages run the test-only masked dense reference (same numbers).
+    (r"\b(TealConfig|CatsConfig|DejaVuConfig)\((?!.*backend=)", r'\1(backend="reference", '),
     # The GPU-kernel defaults of the weight compressions, replaced by their references (same numerics).
     (r"(?<!\w)(DraftQuantConfig|QuantConfig)\((?![^)]*(?<!\w)backend\s*=)", r'\1(backend="reference", '),
     (r"(?<!\w)PruneConfig\((?![^)]*(?<!\w)semi_structured\s*=)", "MaskedPruneConfig(semi_structured=False, "),
@@ -135,7 +137,19 @@ def run_page(page: Path, workdir: Path, keep_going: bool = False) -> list[tuple[
     namespace = module.__dict__
     namespace.update(MaskedPruneConfig=MaskedPruneConfig, MaskedDraftPruneConfig=MaskedDraftPruneConfig)
     extra = page_substitutions(page)
-    failures = []
+    failures: list[tuple[int, str]] = []
+    from economize.techniques.draft_with import technique as draft_with
+
+    refusal = draft_with._simulated_refusal
+    draft_with._simulated_refusal = lambda name, simulation: None  # the CPU references are simulated (see above)
+    try:
+        _run_blocks(page, namespace, extra, failures, keep_going)
+    finally:
+        draft_with._simulated_refusal = refusal
+    return failures
+
+
+def _run_blocks(page: Path, namespace: dict, extra: list, failures: list[tuple[int, str]], keep_going: bool) -> None:
     for block in blocks(page):
         where = f"{page.name}:{block.line}"
         if block.skip is not None:
@@ -151,7 +165,6 @@ def run_page(page: Path, workdir: Path, keep_going: bool = False) -> list[tuple[
                 break
         else:
             print(f"{where}: ok ({time.time() - start:.1f}s)", flush=True)
-    return failures
 
 
 def main(argv: list[str]) -> int:

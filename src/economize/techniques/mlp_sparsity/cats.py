@@ -26,10 +26,10 @@ from ...core.calibration import (
     resolve_layers,
     token_batches,
 )
-from ...core.metadata import Family, KernelChoice, Saving, Simulation, TechniqueInfo
+from ...core.metadata import Family, KernelChoice, Saving, TechniqueInfo
 from ...core.technique import Capability, Technique, register_technique
 from ..sparsity.sparsify import magnitude_quantile, track_layer_tokens
-from .backends import MLP_SPARSITY_BACKENDS, MlpOps, fallback_simulation
+from .backends import MLP_SPARSITY_BACKENDS, MlpOps
 from .config import CatsConfig
 from .mlp import GatedMlp, MlpPatch, dense_first_half, gated_mlps, masked
 
@@ -91,9 +91,9 @@ class CatsTechnique(Technique):
     """Training-free threshold sparsity of the gated-MLP activations (CATS, see :class:`CatsConfig`).
 
     The thresholds are a buffer (``thresholds``, one entry per selected layer in layer order), saved and loaded with
-    the technique's state dict; a loaded technique skips calibration. The base weights are never changed by the
-    dense backend, the Triton backend stores the down weights transposed while attached, and :meth:`detach`
-    restores both.
+    the technique's state dict; a loaded technique skips calibration. The kernel backends store the down weights
+    transposed while attached (the same values behind the same ``[out, in]`` parameter), and :meth:`detach` restores
+    the row-major storage.
     """
 
     name: ClassVar[str] = CatsConfig.technique
@@ -137,19 +137,18 @@ class CatsTechnique(Technique):
         self.detach()
         backend = MLP_SPARSITY_BACKENDS.get(self.config.backend)()
         policy = self.config.policy
-        for index, value in zip(self.layers, self.thresholds.tolist()):
-            mlp = GatedMlp(getattr(self.adapter.layer(index), self.config.mlp), self.config)
-            device = next(mlp.module.parameters()).device
-            live = torch.tensor(value, dtype=torch.float32, device=device)
-            self._live.append(live)
-            self._patches.append(MlpPatch(mlp, partial(_rule, threshold=live), backend.ops(mlp), policy))
-        self._patches += track_layer_tokens(self.adapter.layers)
-
-    def simulation(self) -> Simulation | None:
-        """The backend's simulation, or the dense fallback of an installed backend on MLPs its kernels cannot serve
-        (:attr:`.backends.MlpOps.realized`)."""
-        ops = [patch.ops for patch in self._patches if isinstance(patch, MlpPatch)]
-        return super().simulation() or fallback_simulation(ops, self.info.saves)
+        backend.check(gated_mlps(self.adapter, self.config))  # before any map is changed
+        try:
+            for index, value in zip(self.layers, self.thresholds.tolist()):
+                mlp = GatedMlp(getattr(self.adapter.layer(index), self.config.mlp), self.config)
+                device = next(mlp.module.parameters()).device
+                live = torch.tensor(value, dtype=torch.float32, device=device)
+                self._live.append(live)
+                self._patches.append(MlpPatch(mlp, partial(_rule, threshold=live), backend.ops(mlp), policy))
+            self._patches += track_layer_tokens(self.adapter.layers)
+        except BaseException:
+            self.detach()
+            raise
 
     def detach(self) -> None:
         for patch in self._patches:

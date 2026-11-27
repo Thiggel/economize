@@ -1,7 +1,7 @@
 """Activation sparsity: TEAL magnitude thresholds on the inputs of the linear maps (Liu et al., ICLR 2025)."""
 
 from .auto_backend import AutoBackend
-from .backends import TEAL_BACKENDS, DenseBackend, Installed, TealBackend
+from .backends import TEAL_BACKENDS, Installed, TealBackend
 from .config import TEAL_ALLOCATIONS, TealConfig
 from .model import SparsityMeter, TealCalibration, calibrate_teal, install_teal, measure_sparsity, teal_modules
 from .sparsify import (
@@ -28,7 +28,6 @@ __all__ = [
     "TEAL_BACKENDS",
     "AutoBackend",
     "AutotuneTritonBackend",
-    "DenseBackend",
     "GreedyStep",
     "Installed",
     "PhasePolicy",

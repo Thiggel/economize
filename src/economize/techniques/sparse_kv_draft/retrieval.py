@@ -169,8 +169,8 @@ class RetrievalPath(SparseKVPath):
 
     :meth:`select_next` makes the next :meth:`~SparseKVPath.run` a selecting step: every full-attention layer runs
     on its whole cache, and the path records the layer's query and keys and stores the selection in buffers of the
-    batch size: the keep mask of :func:`retrieval_keep` (read by the masked view) and the slots of the chosen chunks
-    (:func:`chunk_slots`, read by the gathered view). Until a selection exists :meth:`keep` and :meth:`budget`
+    batch size: the keep mask of :func:`retrieval_keep` (the selection's reference form) and the slots of the chosen
+    chunks (:func:`chunk_slots`, read by the gathered view). Until a selection exists :meth:`keep` and :meth:`budget`
     return ``None`` (dense layers). Buffers are allocated once per batch size (and key count) and overwritten in
     place, so CUDA graphs recorded over a path stay valid across generations.
 
@@ -182,9 +182,10 @@ class RetrievalPath(SparseKVPath):
     may also reuse a larger cache), so its width is the number of new tokens plus that slack and the spread of the
     batch's prompt lengths. The drafter hands the tail to every later step as a tensor (:meth:`using_tail`), so its
     width keys the step's CUDA graphs; :func:`tail_width` buckets it. A selection whose rows are not all valid, or
-    whose gathered entries would be no fewer than the cache's, gets an empty tail and runs on the masked view; so
-    does a model whose cache stores fewer heads than the selection has (a latent cache shared by all heads, as in
-    DeepSeek's multi-head latent attention), since its heads cannot each read their own chunks.
+    whose gathered entries would be no fewer than the cache's, gets an empty tail, and its draft layers read the
+    whole cache with the entries outside :meth:`keep` hidden in the mask (no reads are saved, and none would be by
+    gathering); so does a cache that stores fewer heads than the selection has, whose heads cannot each read their
+    own chunks (TriForce refuses multi-head latent attention caches, the known case, when it attaches).
 
     Args:
         adapter: The model's adapter.
@@ -215,7 +216,7 @@ class RetrievalPath(SparseKVPath):
 
     @property
     def tail(self) -> torch.Tensor | None:
-        """The tail slots of the current selection ``[B, W]`` (``W = 0``: the draft layers run on the masked view),
+        """The tail slots of the current selection ``[B, W]`` (``W = 0``: the draft layers read the whole cache),
         ``None`` without a selection."""
         return self._tail if self._active is not None else None
 
@@ -278,7 +279,7 @@ class RetrievalPath(SparseKVPath):
         return buffers[index]
 
     def budget(self, index: int, mask: torch.Tensor, ctx: LayerContext) -> DraftBudget | None:
-        """The chosen chunks of layer ``index`` and the step's tail; ``None`` (the masked view) while selecting,
+        """The chosen chunks of layer ``index`` and the step's tail; ``None`` (the whole cache) while selecting,
         without a selection for the step's batch, or with an empty tail."""
         if self._selecting is not None or self._active is None or self._active[0] != ctx.batch_size:
             return None

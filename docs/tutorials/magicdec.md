@@ -51,38 +51,16 @@ print(result.cost_summary())
 Every draft step runs all layers, so `relative_layer_tokens` in the cost summary is above one. The saving lies in
 the KV reads, which the call log does not count, and timings on a GPU measure it.
 
-## Gathered and masked views
+## The gathered view
 
-By default (`view="gathered"`) a draft layer writes its new keys and values to the cache as usual and then attends
-over a copy of the `sinks + window` entries of the view, gathered with the matching columns of the attention mask.
-`simulation()` returns `None`. A chain step reads the same slots in every layer, so the slots and the gathered mask
-are computed once per step.
-A tree step gathers the sinks and the `window - 1 + T` slots that hold every window its `T` nodes can see.
-
-`view="masked"` is the numerical reference: the layer reads its whole cache and the mask hides the entries outside
-the view. Both views attend over the same entries, so they draft the same tokens up to the summation order. On `sdpa`
-and `eager` attention the masked entries are still read, so `apply` raises a `SimulatedPathWarning` and
-`simulation()` names the reason. The `economize` attention kernel skips every block of keys that the mask hides from
-all queries, which makes the masked view's saving real as well:
-
-```python
-import dataclasses
-
-import economize.attention
-
-masked_config = dataclasses.replace(MagicDecConfig(budget=512, sinks=4), view="masked")
-print(model.techniques["magicdec"].simulation())  # None
-model.detach()
-
-economize.attention.install()
-base.set_attn_implementation("economize")
-model = economize.apply(base, masked_config, decoding=economize.DecodeConfig(cycle_length=5))
-print(model.techniques["magicdec"].simulation())  # None
-result = model.decode(prompt[0], 64)
-```
-
-On a CPU the kernel falls back to `sdpa`, so the tokens are the same and nothing is skipped. See
-[long-context drafting](../long_context_draft.md#cost) for the cost of both views.
+A draft layer writes its new keys and values to the cache as usual and then attends over a copy of the
+`sinks + window` entries of the view, gathered with the matching columns of the attention mask, and `simulation()`
+returns `None`. A chain step reads the same slots in every layer, so the slots and the gathered mask are computed
+once per step. A tree step gathers the sinks and the `window - 1 + T` slots that hold every window its `T` nodes can
+see. When the view would hold no fewer entries than the cache (a short context), the draft layers read the whole
+cache with the entries outside the view hidden in the mask, which drafts the same tokens, reads no more than
+gathering would and claims no saving. See
+[long-context drafting](../long_context_draft.md#cost) for the cost of the view.
 
 ## Decoding options
 

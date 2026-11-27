@@ -358,13 +358,16 @@ mapping of its fields `prefill`, `refresh`, `decode`, `draft`, `outside`) sets e
 speculative decoding the exact passes verify the drafts, so the default keeps them dense and the output lossless,
 also for a refresh over a single token.
 
-What is exact: the hooks are forward pre-hooks on the base modules, the weights are untouched and `detach()` removes
-every hook. The calibrated sparsity levels and thresholds are buffers of the technique, so they are saved and loaded
+What is exact: the backend stores each sparsified map's weight transposed (presented as the usual `[out, in]` parameter,
+so the values and shape seen by the rest of the model do not change) and replaces the map's `forward`; `detach()`
+restores both. The calibrated sparsity levels and thresholds are buffers of the technique, so they are saved and loaded
 with the recipe and a loaded technique skips calibration.
 
-Speed: the registered `dense` backend multiplies the zeroed input with the dense weight, which simulates TEAL's
-quality and gives no speed-up. The speed-up needs a sparse GEMV kernel that skips the weight columns of zero inputs
-(TEAL's Triton kernel), which is a new entry in `TEAL_BACKENDS`. The paper reports 1.53x at 40% and 1.8x at 50%
+Speed: the backends in `TEAL_BACKENDS` (`auto`, the default, `triton` and `triton_autotune`) run TEAL's sparse GEMV
+kernel, which skips the weight columns of zero inputs, on every sparsified call (more than 16 rows in blocks of 16,
+and with a backward under autograd). They need 16-bit weights on a CUDA device with Triton and refuse any other map
+when the technique is applied, before calibration. No backend multiplies the thresholded input with the dense
+weight, which would give TEAL's quality without its speed-up. The paper reports 1.53x at 40% and 1.8x at 50%
 sparsity for batch-1 decoding on A100 and H100, and less at larger batch sizes, where the zeros of different
 sequences do not line up. `measure_sparsity` counts all tokens, so with `prefill="dense"` a short generation
 measures below the target (0.34 for a 0.4 target in the GPU smoke test). Paper numbers (r) (WikiText perplexity at 0 / 25 / 40 / 50% sparsity): Llama-3-8B 5.87 / 5.94 / 6.21 /
@@ -400,13 +403,15 @@ sparsified. The thresholds and the predictors are saved and loaded with the tech
 calibration and the fit. The family is `ACTIVATION_SPARSITY`, so `teal`, `cats` and `dejavu` exclude each other;
 all three compose with the weight transforms.
 
-Speed: kernels are registered in `MLP_SPARSITY_BACKENDS`. `dense` multiplies masked activations with the dense
-weights and simulates the quality only. `triton` gathers the kept rows of the up (and for Deja Vu the gate) map
-with a row-masked GEMV and multiplies the sparse activation with the down map through TEAL's column-skipping
-GEMV, for calls of up to 16 tokens on 16-bit CUDA weights; other calls (training, prefill, CPU) take the dense
-path. The kernels are tested against the
-dense path in the Triton interpreter (fp32, fp16); the bf16 kernels on a GPU, their speed and the tuning of their
-block sizes are pending hardware checks. vLLM and SGLang fuse the gate and up maps with the activation and offer
+Speed: kernels are registered in `MLP_SPARSITY_BACKENDS`. `triton` gathers the kept rows of the up (and for Deja
+Vu the gate) map with a row-masked GEMV and multiplies the sparse activation with the down map through TEAL's
+column-skipping GEMV; `auto` (the default) runs the same kernels with launch parameters timed on the device. Every
+sparsified call runs on the kernels, calls of more than 16 tokens in blocks of 16, and training backpropagates
+through them. The kernels need 16-bit weights on a CUDA device with Triton, and both backends refuse any other MLP
+when the technique is applied, before calibration, naming the maps they cannot serve. No backend computes the dense
+maps and masks the channels, since that would give the quality of the technique without its saving. The kernels are
+tested against a masked dense reference that lives in the tests, in the Triton interpreter (fp32, fp16) and on a
+GPU (bf16, with gradients). vLLM and SGLang fuse the gate and up maps with the activation and offer
 no hook for a mask chosen before the up map runs, so both engines refuse the two techniques (UNSUPPORTED, HF only).
 Paper numbers (r): CATS at 50% keeps the zero-shot average of Mistral-7B and Llama-2-7B within about 1-2 points
 without fine-tuning and reports about 15% lower end-to-end latency with its kernel; Deja Vu reports over 2x lower

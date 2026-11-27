@@ -2,42 +2,39 @@
 
 A backend turns one MLP into two sparse operations, :meth:`MlpOps.rows` (a map whose dropped *outputs* need not
 be computed: the up map, and for Deja Vu the gate map) and :meth:`MlpOps.cols` (a map whose dropped *inputs* are
-exact zeros: the down map). ``dense`` computes both densely and masks, the numerical reference without a speedup
-(it reports a :class:`~economize.Simulation`); ``triton`` runs the row-masked GEMV of :mod:`.kernel` and TEAL's
-column-sparse GEMV for calls of up to 16 rows on 16-bit CUDA weights, and the dense path elsewhere; the default
-``auto`` (:mod:`.auto_backend`) is ``triton`` that refuses an MLP the kernels cannot serve. New kernels are added as
-further registered backends.
+exact zeros: the down map). ``triton`` runs the row-masked GEMV of :mod:`.kernel` and TEAL's column-sparse GEMV with
+heuristic launch parameters; the default ``auto`` (:mod:`.auto_backend`) runs the same kernels with launch parameters
+timed on the device. Both run every sparsified call on the kernels (calls of more than 16 rows in blocks of at most
+16) and refuse, before calibration, an MLP whose maps the kernels cannot serve. New kernels are added as further
+registered backends.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import ClassVar, Generic, TypeVar, cast
+from typing import Any, ClassVar, Generic, TypeVar, cast
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor, nn
 
 from ..._identity import IdentityMap
-from ...core.metadata import Saving, Simulation, WeightAccess
+from ...core.metadata import WeightAccess
+from ...errors import ConfigError
 from ...registry import Registry
-from ..sparsity.teal_gemv import MAX_ROWS, GemvConfig, teal_gemv, triton_available
-from ..sparsity.triton_backend import kernel_eligible
+from ..sparsity.teal_gemv import MAX_ROWS, GemvConfig, teal_gemv
+from ..sparsity.triton_backend import describe_problems, kernel_eligible, kernel_problems
 from .kernel import RowGemvConfig, row_masked_gemv
 from .mlp import GatedMlp, masked
 
 __all__ = [
     "MLP_SPARSITY_BACKENDS",
-    "DenseMlpBackend",
-    "DenseOps",
     "KernelPlan",
     "MlpOps",
     "MlpSparsityBackend",
     "TritonMlpBackend",
     "TritonOps",
-    "fallback_simulation",
 ]
 
 
@@ -46,12 +43,13 @@ C = TypeVar("C", RowGemvConfig, GemvConfig)
 
 @dataclass(frozen=True)
 class KernelPlan(Generic[C]):
-    """How one map runs its kernel: the launch parameters by call size and the largest call the kernel takes.
+    """How one map runs its kernel: the launch parameters by call size and the rows of one kernel call.
 
     Attributes:
         one_row: Launch parameters of single-row calls (``None``: the kernel's heuristic).
         many_rows: Launch parameters of calls with 2 to :attr:`max_rows` rows (``None``: the kernel's heuristic).
-        max_rows: Calls with more rows take the dense path (at most 16, the kernels' limit).
+        max_rows: Rows of one kernel call (at most 16, the kernels' limit); a call with more rows runs the kernel on
+            consecutive blocks of this many rows.
     """
 
     one_row: C | None = None
@@ -64,14 +62,7 @@ class KernelPlan(Generic[C]):
 
 
 class MlpOps(ABC):
-    """The sparse operations of one installed MLP.
-
-    Attributes:
-        realized: Whether the operations skip the dropped channels in every map they serve (``False``: some map is
-            computed densely and masked, so its saving is only simulated).
-    """
-
-    realized: bool = True
+    """The sparse operations of one installed MLP."""
 
     @abstractmethod
     def rows(self, x: Tensor, linear: nn.Module, keep: Tensor) -> Tensor:
@@ -88,14 +79,15 @@ class MlpOps(ABC):
 class MlpSparsityBackend(ABC):
     """Builds the :class:`MlpOps` of an MLP.
 
+    Every backend runs kernels that skip the dropped channels; a backend that computed the dense maps and masked
+    the channels would give the technique's outputs without its saving, and none is registered.
+
     Attributes:
-        simulation: Set when the backend computes the dense maps and only masks (the saving is not realized).
         weight_access: Set when the backend's kernels read the MLP weights themselves, with the weight storages they
             read (:class:`~economize.WeightAccess`); a technique that leaves the weights in another storage is then
             refused. ``None``: the maps run their own forward.
     """
 
-    simulation: ClassVar[Simulation | None] = None
     weight_access: ClassVar[WeightAccess | None] = None
 
     @abstractmethod
@@ -116,85 +108,144 @@ MLP_SPARSITY_BACKENDS: Registry[type[MlpSparsityBackend]] = Registry(
 )
 
 
-class DenseOps(MlpOps):
-    """Dense maps, masked outputs."""
-
-    realized = False
-
-    def rows(self, x: Tensor, linear: nn.Module, keep: Tensor) -> Tensor:
-        return masked(linear(x), keep)
-
-    def cols(self, h: Tensor, linear: nn.Module) -> Tensor:
-        return cast(Tensor, linear(h))
+def _blocks(rows: int, max_rows: int) -> list[tuple[int, int]]:
+    """``(start, stop)`` of the consecutive blocks of at most ``max_rows`` rows that cover ``rows`` rows."""
+    return [(start, min(start + max_rows, rows)) for start in range(0, rows, max_rows)]
 
 
-@MLP_SPARSITY_BACKENDS.register("dense")
-class DenseMlpBackend(MlpSparsityBackend):
-    """Dense gate, up and down maps with masked channels (reference numerics, no speedup)."""
-
-    simulation = Simulation(Saving.COMPUTE | Saving.LATENCY, "computes the dense MLP maps and masks the channels")
-
-    def ops(self, mlp: GatedMlp) -> MlpOps:
-        return DenseOps()
+def _row_kernel(x: Tensor, weight: Tensor, keep: Tensor, plan: KernelPlan[RowGemvConfig]) -> Tensor:
+    """``(x @ W^T) * keep`` for ``x`` ``[M, in]`` and ``keep`` ``[M, out]``: one row-masked GEMV per block."""
+    parts = [
+        row_masked_gemv(x[a:b], weight, keep[a:b], plan.config(b - a)) for a, b in _blocks(x.shape[0], plan.max_rows)
+    ]
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
 
 
-class TritonOps(DenseOps):
+def _col_kernel(h: Tensor, weight: Tensor, zero: Tensor, plan: KernelPlan[GemvConfig]) -> Tensor:
+    """``h @ W^T`` for ``h`` ``[M, in]`` with exact zeros in the dropped channels: TEAL's GEMV with threshold 0 (it
+    reads only the weight rows of ``W^T`` whose input is nonzero), one call per block."""
+    weight_t = weight.t()
+    parts = [teal_gemv(h[a:b], weight_t, zero, plan.config(b - a)) for a, b in _blocks(h.shape[0], plan.max_rows)]
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
+class _RowGemv(torch.autograd.Function):
+    """``(x @ W^T) * keep`` with the kernel forward and the gradient of that function:
+    ``dx = (dy * keep) @ W``, ``dW = (dy * keep)^T @ x`` (``keep`` has no gradient)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any, x: Tensor, weight: Tensor, keep: Tensor, plan: KernelPlan[RowGemvConfig]
+    ) -> Tensor:
+        ctx.save_for_backward(x, weight, keep)
+        return _row_kernel(x, weight, keep, plan)
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, Tensor | None, None, None]:
+        x, weight, keep = ctx.saved_tensors
+        grad = masked(grad, keep)
+        grad_x = grad @ weight if ctx.needs_input_grad[0] else None
+        grad_w = grad.t() @ x if ctx.needs_input_grad[1] else None
+        return grad_x, grad_w, None, None
+
+
+class _ColGemv(torch.autograd.Function):
+    """``h @ W^T`` with the column-sparse kernel forward and the dense gradient ``dh = dy @ W``, ``dW = dy^T @ h``."""
+
+    @staticmethod
+    def forward(
+        ctx: Any, h: Tensor, weight: Tensor, zero: Tensor, plan: KernelPlan[GemvConfig]
+    ) -> Tensor:
+        ctx.save_for_backward(h, weight)
+        return _col_kernel(h, weight, zero, plan)
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, Tensor | None, None, None]:
+        h, weight = ctx.saved_tensors
+        grad_h = grad @ weight if ctx.needs_input_grad[0] else None
+        grad_w = grad.t() @ h if ctx.needs_input_grad[1] else None
+        return grad_h, grad_w, None, None
+
+
+def _needs_grad(x: Tensor, weight: Tensor) -> bool:
+    return torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad)
+
+
+class TritonOps(MlpOps):
     """The kernels of :class:`TritonMlpBackend` for one MLP.
 
-    Installing stores the down weight transposed (``[in, out]`` row-major behind the same ``[out, in]`` parameter,
-    the layout of TEAL's kernel); :meth:`remove` restores the row-major storage.
+    Every call runs the kernels: the row-masked GEMV on the gate and up maps it is given, TEAL's column-sparse GEMV on
+    the down map, in blocks of at most :attr:`KernelPlan.max_rows` rows, with the gradients of
+    :class:`_RowGemv` and :class:`_ColGemv` under autograd. Installing stores the down weight transposed (``[in, out]``
+    row-major behind the same ``[out, in]`` parameter, the layout of TEAL's kernel); :meth:`remove` restores the
+    row-major storage. A map that another technique replaced or rewrote after the install raises at its next call.
     """
 
     def __init__(self, backend: TritonMlpBackend, mlp: GatedMlp) -> None:
         self.backend = backend
-        self._down: nn.Linear | None = None
-        self._storage_ptr = 0
-        self.realized = all(backend.eligible(m) for m in (mlp.gate, mlp.up, mlp.down))
         # per map object: a map that replaces gate or up later (and may reuse its address) gets no stale plan
         self._row_plans: IdentityMap[nn.Module, KernelPlan[RowGemvConfig]] = IdentityMap()
         for m in (mlp.gate, mlp.up):
-            if backend.eligible(m):
-                self._row_plans[m] = backend.row_plan(cast(nn.Linear, m))
-        self._down_plan: KernelPlan[GemvConfig] = KernelPlan()
-        down = mlp.down
-        if backend.eligible(down):
-            linear = cast(nn.Linear, down)
-            linear.weight.data = linear.weight.data.t().contiguous().t()
-            self._down, self._storage_ptr = linear, linear.weight.data.data_ptr()
-            self._zero = torch.zeros((), dtype=torch.float32, device=linear.weight.device)
-            self._down_plan = backend.gemv_plan(linear)
+            self._row_plans[m] = backend.row_plan(cast(nn.Linear, m))
+        down = cast(nn.Linear, mlp.down)
+        down.weight.data = down.weight.data.t().contiguous().t()
+        self._down: nn.Linear | None = down
+        self._storage_ptr = down.weight.data.data_ptr()
+        self._zero = torch.zeros((), dtype=torch.float32, device=down.weight.device)
+        self._down_plan = backend.gemv_plan(down)
 
     @staticmethod
-    def _small(x: Tensor, weight: Tensor) -> int:
-        """The row count of ``x`` when the kernels take it, else 0."""
-        rows = x.numel() // max(x.shape[-1], 1)
-        grad = torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad)
-        return rows if 0 < rows <= MAX_ROWS and not grad and x.dtype == weight.dtype else 0
+    def _flat(x: Tensor, weight: Tensor, what: str) -> Tensor:
+        if x.dtype != weight.dtype:
+            raise RuntimeError(
+                f"the sparse MLP kernel of the {what} takes inputs in the weight's dtype {weight.dtype}, got {x.dtype}"
+            )
+        return x.reshape(x.shape[:-1].numel(), x.shape[-1])
 
     def rows(self, x: Tensor, linear: nn.Module, keep: Tensor) -> Tensor:
-        weight = getattr(linear, "weight", None)
-        if not (isinstance(weight, Tensor) and self.backend.eligible(linear)):
-            return super().rows(x, linear, keep)
-        rows = self._small(x, weight)
         plan = self._row_plans.get(linear)
-        if not rows or plan is None or rows > plan.max_rows or weight.stride(1) != 1:
-            return super().rows(x, linear, keep)
-        out = row_masked_gemv(
-            x.reshape(rows, x.shape[-1]), weight, keep.reshape(rows, -1), plan.config(rows)
-        ).reshape(*x.shape[:-1], weight.shape[0])
+        weight = getattr(linear, "weight", None)
+        if plan is None or not isinstance(weight, Tensor) or not kernel_eligible(linear) or weight.stride(1) != 1:
+            raise RuntimeError(
+                f"the row-masked GEMV cannot run the map {type(linear).__name__}: it was replaced or its weight was "
+                "rewritten after the MLP sparsity technique was installed (another technique changed it); detach the "
+                "technique and attach it again"
+            )
+        if x.shape[:-1].numel() == 0:
+            return masked(cast(Tensor, linear(x)), keep)  # no rows: no multiply-adds either way
+        flat = self._flat(x, weight, "gate or up map")
+        mask = keep.reshape(flat.shape[0], -1)
+        if _needs_grad(x, weight):
+            out = cast(Tensor, _RowGemv.apply(flat, weight, mask, plan))
+        else:
+            out = _row_kernel(flat, weight, mask, plan)
+        out = out.reshape(*x.shape[:-1], weight.shape[0])
         bias = getattr(linear, "bias", None)
         return out if bias is None else out + masked(bias.expand_as(out), keep)
 
     def cols(self, h: Tensor, linear: nn.Module) -> Tensor:
         down = self._down
-        if down is not linear or down is None or not down.weight.t().is_contiguous():
-            return super().cols(h, linear)
-        weight = down.weight
-        rows = self._small(h, weight)
-        plan = self._down_plan
-        if not rows or rows > plan.max_rows:
-            return F.linear(h, weight, down.bias)
-        out = teal_gemv(h.reshape(rows, h.shape[-1]), weight.t(), self._zero, plan.config(rows))
+        weight = getattr(linear, "weight", None)
+        if (
+            down is not linear
+            or down is None
+            or not isinstance(weight, Tensor)
+            or type(weight.data) is not Tensor
+            or weight.data_ptr() != self._storage_ptr
+            or not weight.t().is_contiguous()
+        ):
+            raise RuntimeError(
+                "TEAL's column-sparse GEMV cannot run the down map: it was replaced or its weight was rewritten after "
+                "the MLP sparsity technique was installed (another technique changed it), so the kernel's transposed "
+                "storage is gone; detach the technique and attach it again"
+            )
+        if h.shape[:-1].numel() == 0:
+            return cast(Tensor, down(h))
+        flat = self._flat(h, weight, "down map")
+        if _needs_grad(h, weight):
+            out = cast(Tensor, _ColGemv.apply(flat, weight, self._zero, self._down_plan))
+        else:
+            out = _col_kernel(flat, weight, self._zero, self._down_plan)
         if down.bias is not None:
             out = out + down.bias
         return out.reshape(*h.shape[:-1], out.shape[-1])
@@ -208,11 +259,13 @@ class TritonOps(DenseOps):
 
 @MLP_SPARSITY_BACKENDS.register("triton")
 class TritonMlpBackend(MlpSparsityBackend):
-    """Row-masked GEMV for the up (and gate) maps and TEAL's column-sparse GEMV for the down map (Triton), for calls
-    of up to 16 rows on 16-bit CUDA weights; the dense masked path elsewhere (training, prefill, CPU).
+    """Row-masked GEMV for the up (and gate) maps and TEAL's column-sparse GEMV for the down map (Triton) on every
+    sparsified call, with heuristic launch parameters.
 
-    The launch parameters of every map come from :meth:`row_plan` and :meth:`gemv_plan`, which a subclass overrides
-    to tune them (the default ``auto`` backend times them on the device, :mod:`.autotune`).
+    :meth:`check` refuses MLPs whose maps the kernels cannot serve (no Triton or no CUDA device, a CPU, float32,
+    quantized or packed weight): a dense matmul with masked channels would give the technique's outputs without its
+    saving. The launch parameters of every map come from :meth:`row_plan` and :meth:`gemv_plan`, which a subclass
+    overrides to tune them (the default ``auto`` backend times them on the device, :mod:`.autotune`).
 
     Attributes:
         row_config: Launch parameters of the row-masked kernel (``None``: :func:`.kernel.default_row_config`).
@@ -223,18 +276,26 @@ class TritonMlpBackend(MlpSparsityBackend):
     gemv_config: ClassVar[GemvConfig | None] = None
     weight_access = WeightAccess(
         "the sparse Triton GEMV of the MLP maps",
-        alternative="backend='dense' runs the masked dense reference instead (simulated, no speedup)",
+        alternative="CATS and Deja Vu run only on their kernels, which need plain bfloat16 or float16 nn.Linear "
+        "weights on CUDA",
     )
 
-    @classmethod
-    def usable(cls) -> bool:
-        """Whether the kernels can run here (Triton and a CUDA device)."""
-        return triton_available()
-
-    @classmethod
-    def eligible(cls, module: nn.Module) -> bool:
-        """Whether the kernels can serve ``module`` (an ``nn.Linear`` with a plain 16-bit CUDA weight)."""
-        return cls.usable() and kernel_eligible(module)
+    def check(self, mlps: Mapping[int, GatedMlp]) -> None:
+        """Raise a :class:`~economize.errors.ConfigError` unless the kernels can serve the gate, up and down maps of
+        every MLP in ``mlps`` (keyed by the 1-indexed layer)."""
+        maps = {
+            f"layer {index} {part}": getattr(mlp, part)
+            for index, mlp in mlps.items()
+            for part in ("gate", "up", "down")
+        }
+        problems = kernel_problems(maps)
+        if problems:
+            raise ConfigError(
+                f"MLP channel sparsity runs on the sparse Triton GEMV kernels, which cannot serve {len(problems)} "
+                f"of the {len(maps)} maps ({describe_problems(problems)}). Load the model in bfloat16 or float16 on "
+                "a CUDA device with Triton installed; CATS and Deja Vu have no CPU, float32 or quantized-weight "
+                "kernel, and dense maps with masked channels would give their outputs without their saving."
+            )
 
     def row_plan(self, linear: nn.Linear) -> KernelPlan[RowGemvConfig]:
         """How the row-masked kernel runs the up (or gate) map ``linear``: :attr:`row_config` for every call size."""
@@ -245,15 +306,5 @@ class TritonMlpBackend(MlpSparsityBackend):
         return KernelPlan(self.gemv_config, self.gemv_config)
 
     def ops(self, mlp: GatedMlp) -> MlpOps:
+        self.check({0: mlp})  # the techniques check with the real layer indices before calibrating
         return TritonOps(self, mlp)
-
-
-def fallback_simulation(ops: Iterable[MlpOps], saves: Saving) -> Simulation | None:
-    """The simulation of installed operations of which some compute a map densely (:attr:`MlpOps.realized` is
-    ``False``), restricted to ``saves``; ``None`` when every MLP realizes its saving."""
-    found = list(ops)
-    dense = sum(not o.realized for o in found)
-    if not dense:
-        return None
-    reason = f"computes the dense maps and masks the channels in {dense} of {len(found)} MLPs the kernels cannot serve"
-    return Simulation(Saving.COMPUTE | Saving.LATENCY, reason).within(saves)

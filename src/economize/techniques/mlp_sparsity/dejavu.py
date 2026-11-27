@@ -35,7 +35,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from ...core.calibration import LayerwiseCalibration, calibration_source, token_batches
-from ...core.metadata import Family, KernelChoice, Saving, Simulation, TechniqueInfo
+from ...core.metadata import Family, KernelChoice, Saving, TechniqueInfo
 from ...core.technique import Capability, Technique, register_technique
 from ...errors import UnsupportedModelError
 from ...train.objective import (
@@ -47,7 +47,7 @@ from ...train.objective import (
     register_objective,
 )
 from ..sparsity.sparsify import track_layer_tokens
-from .backends import MLP_SPARSITY_BACKENDS, MlpOps, fallback_simulation
+from .backends import MLP_SPARSITY_BACKENDS, MlpOps
 from .config import DejaVuConfig
 from .mlp import GatedMlp, MlpPatch, dense_first_half, ffn_width, gated_mlps, masked, topk_mask
 
@@ -162,9 +162,9 @@ class DejaVuTechnique(Technique):
     """Contextual FFN-channel sparsity with a trained predictor per layer (Deja Vu, see :class:`DejaVuConfig`).
 
     The predictors are the submodules ``predictors[str(layer)]``, saved and loaded with the technique's state dict
-    together with the buffer ``fitted``; a loaded technique skips the attach-time fit. The base weights are never
-    changed by the dense backend, the Triton backend stores the down weights transposed while attached, and
-    :meth:`detach` restores both.
+    together with the buffer ``fitted``; a loaded technique skips the attach-time fit. The kernel backends store the
+    down weights transposed while attached (the same values behind the same ``[out, in]`` parameter), and
+    :meth:`detach` restores the row-major storage.
 
     Attributes:
         predictors: One ``Linear(d, rank) -> Linear(rank, ffn)`` per selected layer, keyed by the layer.
@@ -221,20 +221,20 @@ class DejaVuTechnique(Technique):
         self.detach()
         backend = MLP_SPARSITY_BACKENDS.get(self.config.backend)()
         policy = self.config.policy
-        for index in self.layers:
-            layer = self.adapter.layer(index)
-            mlp = GatedMlp(getattr(layer, self.config.mlp), self.config)
-            if self.config.predictor_input == "lookahead":
-                self._patches.append(self._norm(layer, index).register_forward_hook(partial(self._keep_source, index)))
-            self._patches.append(MlpPatch(mlp, partial(self._rule, index), backend.ops(mlp), policy))
-            self._patches.append(mlp.module.register_forward_pre_hook(partial(self._record, index, mlp)))
-        self._patches += track_layer_tokens(self.adapter.layers)
-
-    def simulation(self) -> Simulation | None:
-        """The backend's simulation, or the dense fallback of an installed backend on MLPs its kernels cannot serve
-        (:attr:`.backends.MlpOps.realized`)."""
-        ops = [patch.ops for patch in self._patches if isinstance(patch, MlpPatch)]
-        return super().simulation() or fallback_simulation(ops, self.info.saves)
+        backend.check(gated_mlps(self.adapter, self.config))  # before any map is changed
+        try:
+            for index in self.layers:
+                layer = self.adapter.layer(index)
+                mlp = GatedMlp(getattr(layer, self.config.mlp), self.config)
+                if self.config.predictor_input == "lookahead":
+                    hook = partial(self._keep_source, index)
+                    self._patches.append(self._norm(layer, index).register_forward_hook(hook))
+                self._patches.append(MlpPatch(mlp, partial(self._rule, index), backend.ops(mlp), policy))
+                self._patches.append(mlp.module.register_forward_pre_hook(partial(self._record, index, mlp)))
+            self._patches += track_layer_tokens(self.adapter.layers)
+        except BaseException:
+            self.detach()
+            raise
 
     def detach(self) -> None:
         for patch in self._patches:

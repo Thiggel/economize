@@ -3,9 +3,10 @@
 Both drafters run the base model with its own weights; their full-attention layers read a StreamingLLM view
 (MagicDec) or the retrieved prompt chunks (TriForce) of the shared cache, and the exact pass reads all of it. So in
 float32 greedy decoding equals plain greedy decoding for every view, every draft policy and every family. The views
-are checked against pure-Python references of the two rules. The default gathered view hands each draft layer only
-its budget's entries; it drafts the same tokens as the masked reference view, which hides the other entries in the
-mask. The CUDA graph and kernel tests need ``-m gpu``.
+are checked against pure-Python references of the two rules. The gathered view (the one built-in view) hands each
+draft layer only its budget's entries; it drafts the same tokens as the masked oracle of the tests
+(:mod:`reference_backends`), which hides the other entries in the mask. The CUDA graph and kernel tests need
+``-m gpu``.
 """
 
 from __future__ import annotations
@@ -140,7 +141,8 @@ def test_the_sparse_drafters_are_lossless_on_every_family(name: str, family: str
     base = make_family_model(family)
     adapter = economize.arch.adapter_for(base)
     allowed = ("sdpa", "eager") if name == "magicdec" else ("sdpa",)
-    if not sparse_layers(adapter) or adapter.attn_implementation not in allowed:
+    latent = name == "triforce" and bool(getattr(adapter.config, "kv_lora_rank", None))
+    if not sparse_layers(adapter) or adapter.attn_implementation not in allowed or latent:
         with pytest.raises(ConfigError):
             economize.apply(base, CONFIGS[name]())
         return
@@ -155,23 +157,26 @@ def test_the_sparse_drafters_are_lossless_on_every_family(name: str, family: str
 
 
 @torch.no_grad()
-def test_triforce_masks_on_a_latent_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    """DeepSeek's latent cache shares every entry between the heads, so the per-head chunks are masked (and the
-    technique says that the saving is simulated) while MagicDec's head-independent window still gathers."""
+def test_triforce_refuses_a_latent_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DeepSeek's latent cache shares every entry between the heads, so per-head chunks cannot be gathered: TriForce
+    is refused at attach (and by the support table), while MagicDec's head-independent window gathers losslessly."""
     base = make_family_model("deepseek_v3")
+    before = {k: v.clone() for k, v in base.state_dict().items()}
+    with pytest.raises(ConfigError, match="multi-head latent attention"):
+        economize.apply(base, CONFIGS["triforce"]())
+    assert all(torch.equal(before[k], v) for k, v in base.state_dict().items())
     prompts = _prompts(lengths=(90, 70, 80))
     greedy = [reference_greedy(base, p, 16).tolist() for p in prompts]
-    for name, gathers in (("triforce", False), ("magicdec", True)):
-        model = economize.apply(base, CONFIGS[name]())
-        (technique,) = model.techniques.values()
-        assert (technique.simulation() is None) is gathers
-        counter = _GatherCount(monkeypatch)
-        try:
-            results = model.decode_batch(prompts, 16, decoding=_decoding("chain"))
-            assert [r.tokens.tolist() for r in results] == greedy
-        finally:
-            model.detach()
-        assert (counter.calls > 0) is gathers, name
+    model = economize.apply(base, CONFIGS["magicdec"]())
+    (technique,) = model.techniques.values()
+    assert technique.simulation() is None
+    counter = _GatherCount(monkeypatch)
+    try:
+        results = model.decode_batch(prompts, 16, decoding=_decoding("chain"))
+        assert [r.tokens.tolist() for r in results] == greedy
+    finally:
+        model.detach()
+    assert counter.calls > 0
 
 
 # ---- what the views keep --------------------------------------------------------------------------------------------
@@ -473,7 +478,8 @@ def test_triforce_masks_when_gathering_would_read_the_whole_cache(monkeypatch: p
 @torch.no_grad()
 def test_a_budget_covering_the_context_drafts_the_exact_model(name: str) -> None:
     """With a budget beyond the context the view is the whole cache, so every cycle accepts all four drafts; a
-    small budget accepts fewer."""
+    small budget accepts fewer once the context is long enough to gather (on a shorter one TriForce's chunks and tail
+    cover the cache, and its draft layers read the whole cache like the base model's)."""
     base = make_tiny_model()
     base.lm_head.weight.data *= 30
     prompts = _prompts()
@@ -487,6 +493,9 @@ def test_a_budget_covering_the_context_drafts_the_exact_model(name: str) -> None
         assert accepted[:-1] == [4] * (len(accepted) - 1) and accepted
     model.detach()
     small = economize.apply(base, CONFIGS[name]())
+    if name == "triforce":
+        prompts = _prompts(lengths=LONG_LENGTHS)
+        greedy = [reference_greedy(base, p, MAX_NEW).tolist() for p in prompts]
     results = small.decode_batch(prompts, MAX_NEW, decoding=_decoding("chain"))
     assert [r.tokens.tolist() for r in results] == greedy
     assert _accepted(results) < 4
@@ -527,21 +536,17 @@ def test_triforce_refuses_eager_attention() -> None:
 
 @pytest.mark.parametrize("name", sorted(CONFIGS))
 def test_the_metadata_describes_a_lossless_latency_drafter(name: str) -> None:
-    """The default gathered view realizes the saving; the masked reference view simulates it on ``sdpa``."""
+    """The gathered view realizes the saving, so the technique reports no simulation."""
     model = economize.apply(make_tiny_model(), CONFIGS[name]())
     (technique,) = model.techniques.values()
     assert technique.info.lossless and technique.info.saves is Saving.LATENCY
     assert technique.simulation() is None
-    masked = economize.apply(make_tiny_model(), replace(CONFIGS[name](), view="masked"))
-    (technique,) = masked.techniques.values()
-    simulation = technique.simulation()
-    assert simulation is not None and "reads" in simulation.reason
 
 
 @pytest.mark.parametrize("build", [MagicDecConfig, TriForceConfig])
 def test_the_default_configs_report_no_simulated_backend(build: Any) -> None:
     """The default configurations realize their saving on transformers and every other backend refuses them with
-    its reason; only the explicit masked view reports a simulation."""
+    its reason. No view of the library masks entries the kernel still reads."""
     support = economize.backend_support(build())
     assert [name for name, entry in support.items() if entry.status is SupportStatus.SIMULATED] == []
     assert support["transformers"].status is SupportStatus.REAL
@@ -549,12 +554,11 @@ def test_the_default_configs_report_no_simulated_backend(build: Any) -> None:
         assert entry.status is SupportStatus.REAL or entry.detail, name
     for name in ("gguf", "mlx"):  # the family default names hidden states, which these drafters do not read
         assert "hidden states" not in support[name].detail, name
-    masked = economize.backend_support(build(view="masked"))
-    assert masked["transformers"].status is SupportStatus.SIMULATED
+    assert DRAFT_VIEWS.get("masked").__module__ == "reference_backends"  # the oracle lives in the tests
 
 
 def test_the_views_are_registered() -> None:
-    assert {"gathered", "masked"} <= set(DRAFT_VIEWS.names())
+    assert "gathered" in DRAFT_VIEWS.names()
     with pytest.raises(ConfigError):
         MagicDecConfig(view="nope")
 

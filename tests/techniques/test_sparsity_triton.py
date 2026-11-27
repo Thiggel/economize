@@ -12,11 +12,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from economize.errors import ConfigError
 from economize.runtime import phase
 from economize.techniques.prune import token_batches
 from economize.techniques.sparsity import (
     TEAL_BACKENDS,
-    DenseBackend,
     PhasePolicy,
     TealConfig,
     TritonBackend,
@@ -26,6 +26,7 @@ from economize.techniques.sparsity import (
 )
 from economize.techniques.sparsity.teal_gemv import MAX_ROWS, default_config, teal_gemv, triton_available
 from economize.techniques.sparsity.triton_backend import kernel_eligible
+from reference_backends import ReferenceTealBackend
 
 pytestmark = pytest.mark.skipif(not triton_available(), reason="needs Triton and a CUDA GPU")
 
@@ -117,12 +118,12 @@ def _linear(n: int, k: int, bias: bool = True) -> nn.Linear:
 
 
 @pytest.mark.parametrize("rows", [1, 2, 9, 16, 64])
-def test_installed_map_matches_dense_backend(rows: int) -> None:
+def test_installed_map_matches_the_reference(rows: int) -> None:
     linear = _linear(5376, 2048)
     x = _inputs(rows, 2048, seed=rows).reshape(1, rows, 2048)
     t = _threshold(x, 0.5)
     expected = {}
-    dense = DenseBackend().install({"map": linear}, {"map": t}, "all")
+    dense = ReferenceTealBackend().install({"map": linear}, {"map": t}, "all")
     for name in (None, "decode", "refresh"):
         with phase(name):
             expected[name] = linear(x)
@@ -132,12 +133,37 @@ def test_installed_map_matches_dense_backend(rows: int) -> None:
         for name, reference in expected.items():
             with phase(name):
                 out = linear(x)
-            if rows > MAX_ROWS:  # the dense fallback: the same cuBLAS call on the same values
-                assert torch.allclose(out, reference, atol=1e-2, rtol=1e-2)
-            else:
-                assert _relative_error(out, reference.float()) < 1e-2
+            assert _relative_error(out, reference.float()) < 1e-2  # over 16 rows: the kernel on blocks of 16
     finally:
         installed.remove()
+
+
+@pytest.mark.parametrize("rows", [1, 9, 40])
+@torch.enable_grad()  # the autouse fixture of conftest.py turns gradients off
+def test_installed_map_gradients_match_the_masked_dense_reference(rows: int) -> None:
+    """Under autograd the kernel forward (in blocks of 16 rows above 16) has the gradients of
+    ``sparsify(x, t) @ W^T + b``: ``dx = (dy @ W) * 1[|x| > t]`` and ``dW = dy^T @ sparsify(x, t)``."""
+    linear = _linear(1024, 512)
+    x = _inputs(rows, 512, seed=rows).reshape(1, rows, 512)
+    t = _threshold(x, 0.5)
+    grad = _inputs(rows, 1024, seed=100 + rows).reshape(1, rows, 1024)
+    x_ref = x.float().requires_grad_()
+    w_ref = linear.weight.detach().float().requires_grad_()
+    keep = x_ref.detach().abs() > t
+    out_ref = F.linear(x_ref * keep, w_ref, linear.bias.detach().float())
+    out_ref.backward(grad.float())
+    installed = TritonBackend().install({"map": linear}, {"map": t}, "all")
+    try:
+        x_in = x.clone().requires_grad_()
+        out = linear(x_in)
+        out.backward(grad)
+    finally:
+        installed.remove()
+    assert _relative_error(out, out_ref.detach()) < 1e-2
+    assert x_in.grad is not None and linear.weight.grad is not None and linear.bias.grad is not None
+    assert _relative_error(x_in.grad, x_ref.grad) < 1e-2
+    assert _relative_error(linear.weight.grad, w_ref.grad) < 1e-2
+    assert (x_in.grad[~keep] == 0).all()
 
 
 def test_install_stores_the_weight_transposed_in_place_and_remove_restores_it() -> None:
@@ -171,19 +197,15 @@ def test_phase_policy_dense_calls_skip_the_kernel() -> None:
         installed.remove()
 
 
-def test_ineligible_maps_get_the_dense_hook() -> None:
+def test_ineligible_maps_are_refused_before_any_patch() -> None:
     fp32 = nn.Linear(64, 32).cuda()
     bf16 = _linear(32, 64)
     assert not kernel_eligible(fp32) and kernel_eligible(bf16)
     t = torch.tensor(0.5, device="cuda")
-    x = torch.randn(1, 1, 64, device="cuda")
-    installed = TritonBackend().install({"fp32": fp32, "bf16": bf16}, {"fp32": t, "bf16": t}, "all")
-    try:
-        assert "forward" not in fp32.__dict__ and "forward" in bf16.__dict__
-        assert torch.equal(fp32(x), F.linear(sparsify(x, t), fp32.weight, fp32.bias))
-    finally:
-        installed.remove()
-    assert "forward" not in bf16.__dict__ and torch.equal(fp32(x), F.linear(x, fp32.weight, fp32.bias))
+    with pytest.raises(ConfigError, match=r"cannot serve 1 of the 2 maps.*fp32"):
+        TritonBackend().install({"fp32": fp32, "bf16": bf16}, {"fp32": t, "bf16": t}, "all")
+    # the refusal comes before any map is patched
+    assert "forward" not in fp32.__dict__ and "forward" not in bf16.__dict__
 
 
 def test_cuda_graph_replay_reads_the_live_threshold_and_input() -> None:
@@ -217,7 +239,7 @@ def test_cuda_graph_replay_reads_the_live_threshold_and_input() -> None:
 # ---- model level ---------------------------------------------------------------------------------------------------
 
 
-def test_tiny_model_logits_match_dense_backend(tiny2, adapter_of, calib, held_out) -> None:
+def test_tiny_model_logits_match_the_reference(tiny2, adapter_of, calib, held_out) -> None:
     adapter = adapter_of(tiny2)
     config = TealConfig(sparsity=0.5, allocation="uniform", prefill="all")
     thresholds = calibrate_teal(adapter, config, token_batches(calib)).thresholds
@@ -226,7 +248,7 @@ def test_tiny_model_logits_match_dense_backend(tiny2, adapter_of, calib, held_ou
     ids = held_out.cuda()
     calls = {"step": ids[:, :1], "verify": ids[:1, :9], "prefill": ids}  # 2, 9 and 48 rows
     logits = {}
-    for backend in ("dense", "triton"):
+    for backend in ("reference", "triton"):
         installed, _ = install_teal(adapter, thresholds, replace(config, backend=backend))
         try:
             logits[backend] = {name: model(x).logits.float() for name, x in calls.items()}
@@ -234,7 +256,7 @@ def test_tiny_model_logits_match_dense_backend(tiny2, adapter_of, calib, held_ou
             installed.remove()
     dense_logits = {name: model(x).logits.float() for name, x in calls.items()}
     for name in calls:
-        reference, out = logits["dense"][name], logits["triton"][name]
+        reference, out = logits["reference"][name], logits["triton"][name]
         assert (reference - dense_logits[name]).abs().max() > 0.05  # the thresholds change the logits
         assert _relative_error(out, reference) < 2e-2, name
         assert (out.argmax(-1) == reference.argmax(-1)).float().mean() > 0.95, name

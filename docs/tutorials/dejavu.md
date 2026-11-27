@@ -18,9 +18,9 @@ tokens (`fit_steps` Adam steps per layer), and the objective `dejavu` trains the
 so `detach()` restores the base model. The default backend `auto` runs the Triton kernels of CATS, which read only
 the kept rows of the gate and up maps and the kept columns of the down map in batch-1 decoding, with launch
 parameters timed per map shape. It needs CUDA, Triton and bfloat16 or float16 weights, and raises `ConfigError`
-otherwise. `backend="dense"` masks around the dense maps, which reproduces the quality, saves nothing and reports
-itself in `model.simulations()`. On a CPU, pass `DejaVuConfig(..., backend="dense")` to run the examples of this
-page. `prefill` chooses which calls are sparsified, as for TEAL, and by default only decoding and draft steps are.
+when it attaches otherwise, naming every map the kernels cannot serve and why, before the predictors are fitted.
+There is no dense fallback, since dense maps with masked channels would give Deja Vu's outputs without its saving.
+`prefill` chooses which calls are sparsified, as for TEAL, and by default only decoding and draft steps are.
 
 ## Setup
 
@@ -87,9 +87,8 @@ print(perplexity(model, windows))
 
 ## Kernels
 
-The kernels and their dispatch are those of [CATS](cats.md#kernels): one-row calls run the tuned kernels, larger
-calls run them only when the tuned multi-row kernel beats the dense matmul, and calls of more than 16 rows take the
-dense path.
+The kernels and their dispatch are those of [CATS](cats.md#kernels): every sparsified call runs the tuned kernels,
+calls of more than 16 rows in blocks of 16, and the exact passes stay on the unchanged MLP by default.
 
 <!-- not run: needs a CUDA GPU -->
 ```python
