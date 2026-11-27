@@ -25,6 +25,7 @@ from economize.techniques.lowrank import (
 from economize.techniques.prune import token_batches
 from economize.techniques.prune.calibration import linear_modules
 from economize.techniques.quant import QuantConfig, quantize_model
+from references import MaskedPruneConfig
 
 requires_weights_contract = pytest.mark.skipif(
     not hasattr(Capability, "WEIGHTS"), reason="needs the economize v0.2 Technique contract (Capability.WEIGHTS)"
@@ -303,7 +304,7 @@ def test_quantization_sees_both_factors(tiny2, adapter_of, held_out) -> None:
     adapter = adapter_of(tiny2)
     lowrank_model(adapter, LowRankConfig(method="svd", compression=0.2))
     before = tiny2(held_out).logits
-    summary = quantize_model(adapter, QuantConfig(format="int8", symmetric=True, group_size=None, backend="fake"))
+    summary = quantize_model(adapter, QuantConfig(format="int8", symmetric=True, group_size=None, backend="reference"))
     assert summary["modules"] == 28  # every compressed map is two plain linear maps
     assert not torch.equal(tiny2(held_out).logits, before)
 
@@ -359,11 +360,10 @@ def test_lowrank_technique(tiny2, tiny_factory, adapter_of, calib, attach_contex
 
 def test_pruning_before_the_factorization_warns(calib) -> None:
     import economize
-    from economize.techniques.prune import PruneConfig
     from helpers import make_tiny_model
 
     with pytest.warns(UserWarning, match="the factors are dense"):
         economize.apply(
-            make_tiny_model(), PruneConfig(method="magnitude", sparsity=0.5, semi_structured=False),
+            make_tiny_model(), MaskedPruneConfig(method="magnitude", sparsity=0.5),
             LowRankConfig(method="svd", compression=0.3), calibration=calib,
         )

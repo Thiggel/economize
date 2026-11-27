@@ -71,7 +71,8 @@ def test_lossless_refuses_a_lossy_technique_that_changes_the_exact_pass() -> Non
     with pytest.raises(ConfigError, match=r"lossy technique\(s\) \['kv_evict'\]"):
         evicting.decoder(DecodeConfig(cycle_length=3, lossless=True))
     evicting.decoder(DecodeConfig(cycle_length=3))  # lossless=None: the caller accepts the technique's loss
-    quantized = apply(make_tiny_model(), QuantConfig(backend="fake", group_size=None), EarlyExitConfig(exit_layer=3))
+    reference = QuantConfig(backend="reference", group_size=None)
+    quantized = apply(make_tiny_model(), reference, EarlyExitConfig(exit_layer=3))
     quantized.decoder(DecodeConfig(cycle_length=3, lossless=True))  # the exact pass runs the quantized model
 
 

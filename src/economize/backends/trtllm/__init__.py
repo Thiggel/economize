@@ -10,8 +10,8 @@ engine on a machine with TensorRT-LLM and an NVIDIA GPU::
     print(export.settings)               # speculative_config / kv_cache_config for TensorRT-LLM's LLM API
 
 The runtime follows the design of the serving backends: :data:`TRTLLM` holds one adapter per technique (registry
-``economize.trtllm_techniques``) with a support level (``native``, ``densified`` or ``unsupported`` with the
-reason), and :func:`economize.backend_support` reads it under the name ``"trtllm"``. Architectures are registered
+``economize.trtllm_techniques``) with a support level (``native`` or ``unsupported`` with
+the reason), and :func:`economize.backend_support` reads it under the name ``"trtllm"``. Architectures are registered
 in :data:`TRTLLM_ARCHS` (``economize.trtllm_archs``). Importing this package does not import ``tensorrt_llm``.
 """
 

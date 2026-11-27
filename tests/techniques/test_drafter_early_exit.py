@@ -14,6 +14,7 @@ from economize.errors import IncompatibleTechniquesError
 from economize.techniques.early_exit import EarlyExitConfig, EarlyExitKL, EarlyExitTechnique
 from economize.train import DistillKL, ObjectiveModule, default_objective, fit
 from helpers import VOCAB, make_tiny_model, perturb, reference_greedy
+from references import MaskedPruneConfig
 
 LAYERS = 6
 HEADS = ("shared", "readout")
@@ -135,10 +136,9 @@ def test_save_and_load_round_trip(tmp_path) -> None:
 
 
 def test_early_exit_on_a_pruned_model_equals_its_greedy(calib) -> None:
-    from economize.techniques.prune import PruneConfig
 
     base = make_tiny_model()
-    model = economize.apply(base, PruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
+    model = economize.apply(base, MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
                          EarlyExitConfig(exit_layer=3, adaptation="lora", lora_rank=2),
                          decoding=DecodeConfig(cycle_length=4), calibration=calib)
     assert list(model.techniques) == ["prune", "early_exit"]
@@ -154,7 +154,7 @@ def test_draft_quant_quantizes_the_layer_copies_only() -> None:
     base = make_tiny_model()
     reference = {k: v.clone() for k, v in base.state_dict().items()}
     model = economize.apply(base, EarlyExitConfig(exit_layer=3, adaptation="full"),
-                            DraftQuantConfig(group_size=None, backend="fake"),
+                            DraftQuantConfig(group_size=None, backend="reference"),
                          decoding=DecodeConfig(cycle_length=4))
     assert all(torch.equal(v, reference[k]) for k, v in base.state_dict().items())
     prompt = _prompts()[0]

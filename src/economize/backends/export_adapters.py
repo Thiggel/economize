@@ -3,12 +3,11 @@
 A depth-pruned model is a plain model, which every runtime runs (:class:`DepthPruneExport`). Pruned, low-rank and
 LittleBit weights become plain weights only when they are multiplied out
 (:func:`~economize.backends.runtime_export.dense_state`), which drops their whole saving, so their shared adapters
-refuse them: :class:`PruneExport` exports only the explicit masked-dense reference (``semi_structured=False``,
-simulated), and :class:`LowRankExport` and :class:`LittleBitExport` are ``UNSUPPORTED``. A runtime whose format
-stores the factored form registers its own adapter over the shared one (``override=True``; ONNX Runtime does for
-``lowrank``). Quantization depends on the runtime's own formats; :class:`QuantExport` reads that from a runtime's
-subclass (:meth:`QuantExport.stores`, :meth:`QuantExport.stores_weight`). A runtime registers the shared adapters
-with :func:`register_weight_adapters`.
+refuse them: :class:`PruneExport`, :class:`LowRankExport` and :class:`LittleBitExport` are ``UNSUPPORTED``. A
+runtime whose format stores the factored form registers its own adapter over the shared one (``override=True``;
+ONNX Runtime does for ``lowrank``). Quantization depends on the runtime's own formats; :class:`QuantExport` reads
+that from a runtime's subclass (:meth:`QuantExport.stores`, :meth:`QuantExport.stores_weight`). A runtime
+registers the shared adapters with :func:`register_weight_adapters`.
 """
 
 from __future__ import annotations
@@ -26,7 +25,6 @@ if TYPE_CHECKING:
     from ..techniques.quant.grid import QuantizedWeight
 
 __all__ = [
-    "PRUNE_REFERENCE_HINT",
     "DepthPruneExport",
     "LittleBitExport",
     "LowRankExport",
@@ -39,36 +37,17 @@ __all__ = [
 ]
 
 
-#: How to ask for the masked dense pruning reference (the end of every pruning refusal).
-PRUNE_REFERENCE_HINT = ("pass prune(semi_structured=False) to export the masked dense reference (simulated: same "
-                        "outputs, no memory or speed saving)")
-
-
 class PruneExport(ExportTechnique):
-    """``prune``: refused, except the explicit masked-dense reference, whose weights are written dense.
+    """``prune``: refused.
 
     The file formats of these runtimes hold dense weights and their engines have no 2:4 sparse kernel, so a pruned
-    model would run at the dense model's cost. ``semi_structured=False`` asks for that reference explicitly; it is
-    exported dense and reported as simulated (``DENSIFIED``).
-    """
+    model would run at the dense model's cost."""
 
     technique = "prune"
     role = Role.WEIGHTS
     support = Support.UNSUPPORTED
     reason = ("the runtime's file format stores dense weights and its engine has no 2:4 sparse kernel, so the pruned "
-              "model would run at dense cost; " + PRUNE_REFERENCE_HINT)
-    #: What the reference export writes.
-    reference_reason: ClassVar[str] = ("semi_structured=False (the simulated reference): the masked weights are "
-                                       "written dense")
-
-    def level(self, config: TechniqueConfig) -> Support:
-        return Support.DENSIFIED if getattr(config, "semi_structured", None) is False else Support.UNSUPPORTED
-
-    def reason_for(self, config: TechniqueConfig) -> str:
-        return self.reference_reason if self.level(config) is Support.DENSIFIED else self.reason
-
-    def contribute(self, technique: nn.Module, builder: ExportBuilder) -> None:
-        builder.note(self.technique, "pruned weights are written dense (zeros kept): same outputs, no sparse speedup")
+              "model would run at dense cost; run prune with the transformers backend")
 
 
 class LowRankExport(ExportTechnique):
@@ -110,13 +89,13 @@ class QuantExport(ExportTechnique):
     A runtime subclasses this with :meth:`layout_reason` (which configured layouts its file format stores) and
     :meth:`stores_weight` (whether one recorded weight fits that format). The level of a configuration is
 
-    * ``UNSUPPORTED`` for fp8 activations (:attr:`fp8_activations_reason`) and for a layout the format does not
-      store (:meth:`layout_reason`), since writing such weights dequantized would drop the whole saving;
-    * ``DENSIFIED`` for the explicit simulated reference ``backend="fake"``, whose dequantized weights are written
-      dense;
+    * ``UNSUPPORTED`` for fp8 activations (:attr:`fp8_activations_reason`), for a backend whose modules do not hold
+      their codes (:attr:`~economize.techniques.quant.backends.QuantBackend.holds_codes`) and for a layout the
+      format does not store (:meth:`layout_reason`), since writing such weights dequantized would drop the whole
+      saving;
     * ``NATIVE`` otherwise: the codes are copied into the runtime's format. A single weight that does not fit
-      (:meth:`stores_weight`, e.g. an input width the group size does not divide) is still written dequantized,
-      and the export then reports the technique as ``DENSIFIED``.
+      (:meth:`stores_weight`, e.g. an input width the group size does not divide) makes the export raise
+      :class:`~economize.backends.exporters.UnsupportedBackendError` (it is never written dequantized).
     """
 
     technique = "quant"
@@ -153,9 +132,9 @@ class QuantExport(ExportTechnique):
         Returns
         -------
         bool
-            ``True`` for a real kernel backend (anything but ``"fake"``) and a layout the format stores.
+            ``True`` for a backend whose modules hold their codes and a layout the format stores.
         """
-        return getattr(config, "backend", "fake") != "fake" and self.layout_reason(config) is None
+        return _codes_reason(config) is None and self.layout_reason(config) is None
 
     def stores_weight(self, name: str, weight: QuantizedWeight) -> str | None:
         """Why the runtime cannot store one recorded weight in its format (``None``: it can).
@@ -170,15 +149,15 @@ class QuantExport(ExportTechnique):
         Returns
         -------
         str or None
-            The reason the weight is written dequantized instead.
+            The reason the export refuses the weight.
         """
         return None
 
     def level(self, config: TechniqueConfig) -> Support:
         if getattr(config, "fp8_activations", False):
             return Support.UNSUPPORTED
-        if getattr(config, "backend", "fake") == "fake":
-            return Support.DENSIFIED
+        if _codes_reason(config) is not None:
+            return Support.UNSUPPORTED
         return Support.NATIVE if self.layout_reason(config) is None else Support.UNSUPPORTED
 
     def reason_for(self, config: TechniqueConfig) -> str:
@@ -192,16 +171,17 @@ class QuantExport(ExportTechnique):
         Returns
         -------
         str
-            :attr:`fp8_activations_reason`, the :meth:`layout_reason` of a refused layout, or :attr:`reason`.
+            :attr:`fp8_activations_reason`, why the backend's modules hold no codes, the :meth:`layout_reason` of a
+            refused layout, or :attr:`reason`.
         """
         if getattr(config, "fp8_activations", False):
             return self.fp8_activations_reason
-        if getattr(config, "backend", "fake") == "fake":
-            return "backend='fake' (the simulated reference): the dequantized weights are written dense"
+        codes = _codes_reason(config)
+        if codes is not None:
+            return codes
         layout = self.layout_reason(config)
         if layout is not None:
-            return (f"{layout}; choose a layout the format stores or backend='fake' to export the dequantized "
-                    "reference")
+            return f"{layout}; choose a layout the format stores"
         return self.reason
 
     def contribute(self, technique: nn.Module, builder: ExportBuilder) -> None:
@@ -209,19 +189,37 @@ class QuantExport(ExportTechnique):
 
         config = config_of(technique)
         if self.level(config) is not Support.NATIVE:
-            builder.note(self.technique, f"backend {getattr(config, 'backend', '?')!r}: the dequantized weights are "
-                                         "written dense (same outputs, no memory or speed saving)")
-            return
+            raise UnsupportedBackendError(f"quant cannot be exported to {builder.runtime.title}: "
+                                          f"{self.reason_for(config)}")
         recorded = quantized_modules(builder.model)
+        if not recorded:
+            raise UnsupportedBackendError(f"quant: no quantized map holds its codes, so nothing can be written in "
+                                          f"{builder.runtime.title}'s format")
         refused = {name: why for name, weight in recorded.items() if (why := self.stores_weight(name, weight))}
-        builder.quantized.update({name: weight for name, weight in recorded.items() if name not in refused})
-        if refused or not recorded:
-            example = next(iter(refused.items()), ("", "no codes were recorded"))
-            builder.densify(self.technique, f"{len(refused)} of {len(recorded)} quantized maps are written "
-                                            f"dequantized (e.g. {example[0]}: {example[1]})")
+        if refused:
+            name, why = next(iter(refused.items()))
+            raise UnsupportedBackendError(
+                f"{len(refused)} of {len(recorded)} quantized maps have no {builder.runtime.title} format (e.g. "
+                f"{name}: {why}); writing them dequantized would drop their saving, so exclude them from quant "
+                "or choose a layout the format stores"
+            )
+        builder.quantized.update(recorded)
         if builder.quantized:
             builder.note(self.technique, f"{len(builder.quantized)} linear maps keep their codes in "
                                          f"{builder.runtime.title}'s format")
+
+
+def _codes_reason(config: TechniqueConfig) -> str | None:
+    """Why the modules of ``config``'s quantization backend hold no codes to export (``None``: they do)."""
+    from ..techniques.quant.backends import QUANT_BACKENDS
+
+    backend = getattr(config, "backend", None)
+    if not isinstance(backend, str) or backend not in QUANT_BACKENDS:
+        return f"quant backend {backend!r} is not registered"
+    if not QUANT_BACKENDS.get(backend).holds_codes:
+        return (f"quant backend {backend!r} keeps only dequantized weights, which hold no codes for the runtime's "
+                "quantized format")
+    return None
 
 
 def int_bits(config: TechniqueConfig) -> int | None:
@@ -276,8 +274,7 @@ def register_weight_adapters(runtime: ExportRuntime, quant: type[QuantExport] = 
     runtime : ExportRuntime
         The runtime.
     quant : type[QuantExport]
-        The runtime's quantization adapter (default: no quantized format, so only the ``"fake"`` reference is
-        exported, dequantized).
+        The runtime's quantization adapter (default: no quantized format, so ``quant`` is refused).
     """
     for adapter in (*SHARED_WEIGHT_ADAPTERS, quant):
         runtime.register(adapter)

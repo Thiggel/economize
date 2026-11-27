@@ -24,22 +24,27 @@ class DraftPruneConfig(TechniqueConfig):
     modules whose weights are shared with the base model are skipped.
 
     Args:
-        n: Nonzeros kept in every group of ``m`` consecutive input weights.
+        n: Nonzeros kept in every group of ``m`` consecutive input weights. Only 2:4 is accepted: it is the one
+            pattern with a sparse kernel (sparse tensor cores), and other patterns would keep masked dense weights.
         m: Group size along the input dimension. Maps whose input size ``m`` does not divide are skipped.
         score: Registered calibration-free pruning criterion (:data:`~economize.techniques.prune.PRUNE_METHODS`):
             ``"magnitude"`` (the default, lowest ``|W|``).
-        semi_structured: ``True`` (the default) stores the 2:4 weights as ``torch.sparse`` semi-structured tensors
-            (CUDA sm80+, fp16 / bf16) through ``semi_structured_kernel``. ``False`` keeps the masked dense weights:
-            the simulated reference, which changes the acceptance rate exactly as the stored form but saves no time.
+        semi_structured: The 2:4 weights are always stored as ``torch.sparse`` semi-structured tensors (CUDA sm80+,
+            fp16 / bf16) through ``semi_structured_kernel``. ``False`` is refused (it would keep masked dense weights
+            that save no time); the field stays so that saved configs load.
         semi_structured_kernel: Registered storage kernel for the 2:4 weights
-            (:data:`~economize.techniques.prune.SEMI_STRUCTURED_KERNELS`). ``"auto"`` (the default) times dense,
-            cuSPARSELt and CUTLASS per weight shape at decode token counts and keeps the fastest. Ignored with
-            ``semi_structured=False``.
+            (:data:`~economize.techniques.prune.SEMI_STRUCTURED_KERNELS`). ``"auto"`` (the default) times cuSPARSELt
+            and CUTLASS per weight shape at decode token counts and keeps the faster one.
         targets: Globs over module names inside the drafter (``"predictor.*"``, ``"blocks.*"``).
         exclude: Globs removed from ``targets``.
     """
 
     technique: ClassVar[str] = "draft_prune"
+    #: Whether the config may keep masked dense weights (other N:M patterns, ``semi_structured=False``). Only the
+    #: test suite's numerical reference subclass sets it; user configs cannot.
+    _masked_dense: ClassVar[bool] = False
+    #: The prune config class :meth:`as_prune_config` builds (the test reference swaps in its masked-dense one).
+    _prune_config: ClassVar[type[PruneConfig]] = PruneConfig
 
     n: int = 2
     m: int = 4
@@ -59,9 +64,17 @@ class DraftPruneConfig(TechniqueConfig):
             raise ConfigError(f"draft_prune scores weights without calibration data; {self.score!r} needs it "
                               "(use 'magnitude')")
         check_registered("semi-structured kernel", self.semi_structured_kernel, SEMI_STRUCTURED_KERNELS)
-        if self.semi_structured and (self.n, self.m) != (2, 4):
-            raise ConfigError(f"semi_structured storage needs 2:4 sparsity, got {self.n}:{self.m}; pass "
-                              "semi_structured=False for the masked dense weights")
+        if not self._masked_dense:
+            if (self.n, self.m) != (2, 4):
+                raise ConfigError(f"draft_prune {self.n}:{self.m}: only 2:4 pruning has a sparse kernel (sparse "
+                                  "tensor cores); other patterns would keep masked dense weights that save no time. "
+                                  "Use n=2, m=4")
+            if not self.semi_structured:
+                raise ConfigError("semi_structured=False would keep masked dense drafter weights (no speed "
+                                  "saving); 2:4 weights are always stored semi-structured (leave semi_structured "
+                                  "unset)")
+        elif self.semi_structured and (self.n, self.m) != (2, 4):
+            raise ConfigError(f"semi_structured storage needs 2:4 sparsity, got {self.n}:{self.m}")
         check_globs("targets", self.targets)
         check_globs("exclude", self.exclude, allow_empty=True)
 
@@ -73,7 +86,7 @@ class DraftPruneConfig(TechniqueConfig):
     def as_prune_config(self) -> PruneConfig:
         """The equivalent :class:`~economize.techniques.prune.PruneConfig`, which the pruning criterion and the
         storage checks of ``prune`` read."""
-        return PruneConfig(
+        return self._prune_config(
             method=self.score,
             sparsity=self.pattern,
             targets=self.targets,

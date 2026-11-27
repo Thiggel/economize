@@ -19,6 +19,7 @@ from economize.errors import CheckpointFormatError, IncompatibleTechniquesError
 from economize.techniques.medusa import MEDUSA_TREES, MedusaCE, MedusaConfig, MedusaDrafter, MedusaTechnique, TreePlan
 from economize.train import DistillKL, ObjectiveModule, default_objective, fit
 from helpers import PROMPT_LEN, VOCAB, make_tiny_model, perturb, reference_greedy
+from references import MaskedPruneConfig
 
 LAYERS = 6
 TREE = ((0,), (1,), (0, 0), (0, 1), (1, 0), (0, 0, 0))
@@ -258,10 +259,9 @@ def test_save_and_load_round_trip(tree: Any, tmp_path: Path) -> None:
 
 
 def test_medusa_on_a_pruned_model_equals_its_greedy(calib) -> None:
-    from economize.techniques.prune import PruneConfig
 
     base = make_tiny_model()
-    model = economize.apply(base, PruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
+    model = economize.apply(base, MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
                             MedusaConfig(num_heads=3, tree=TREE),
                          decoding=DecodeConfig(cycle_length=4), calibration=calib)
     assert list(model.techniques) == ["prune", "medusa"]

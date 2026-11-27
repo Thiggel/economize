@@ -74,8 +74,7 @@ def _check_float_zeros(config: QuantConfig, float_zeros: bool) -> None:
     if float_zeros and not QUANT_BACKENDS.get(config.backend)().stores_float_zeros(config):
         raise ConfigError(
             f"method {config.method!r} chooses real-valued zero points, which backend {config.backend!r} cannot "
-            f"store for format {config.format!r}: use torchao int4, the method's integer-zero option, or "
-            f"backend='fake' (the simulated reference)"
+            f"store for format {config.format!r}: use torchao int4 or the method's integer-zero option"
         )
 
 
@@ -92,12 +91,12 @@ class QuantConfig(TechniqueConfig):
         symmetric: Integer grids without a zero point.
         backend: ``"auto"`` (default: the fastest installed real kernel for the format, group size, device and
             dtype, among Machete, Marlin, CUTLASS and torchao; an error names the packages to install when none
-            fits, :mod:`.auto`), ``"fake"`` (dequantized weights on any device, the simulated reference: no memory
-            or speed saving), ``"torchao"`` (torchao kernels), ``"marlin"``
+            fits, :mod:`.auto`), ``"torchao"`` (torchao kernels), ``"marlin"``
             (vLLM's Marlin weight-only GEMM, the fast int8 / fp8 path on A100), ``"machete"`` (vLLM's Machete
             int4 / int8 GEMM on H100), ``"cutlass"`` (vLLM's CUTLASS int8 x int8 GEMM, W8A8 with
-            ``activations="int8"``) or ``"compressed-tensors"`` (dequantized weights plus the codes, for an
-            export as a compressed-tensors checkpoint, :mod:`economize.integrations.compressed_tensors`); see
+            ``activations="int8"``) or ``"compressed-tensors"`` (export-only: the codes for a compressed-tensors
+            checkpoint served by vLLM or SGLang; the model does not run in PyTorch,
+            :mod:`economize.integrations.compressed_tensors`); see
             :mod:`.backends`.
         targets: Globs over linear-module names inside a layer.
         exclude: Globs removed from ``targets``.
@@ -105,7 +104,7 @@ class QuantConfig(TechniqueConfig):
         act_order: GPTQ: quantize columns by decreasing Hessian diagonal.
         static_groups: GPTQ with ``act_order`` and groups: fit the groups on contiguous columns first, so they stay
             contiguous (default, runs on every backend); ``False`` is the reference's plain ``act_order``, whose
-            permuted groups only the ``"fake"`` backend stores.
+            permuted groups no registered kernel stores (refused).
         true_sequential: GPTQ: quantize the maps that share an input together, in call order.
         blocksize: GPTQ lazy-update block.
         percdamp: GPTQ relative Hessian damping.
@@ -216,8 +215,8 @@ class DraftQuantConfig(TechniqueConfig):
         group_size: Input columns per scale (``None``: per output channel). Modules whose input size it does not
             divide are skipped.
         symmetric: Integer grids without a zero point.
-        backend: ``"auto"`` (default: the fastest installed real kernel, see :class:`QuantConfig`), ``"fake"``
-            (the simulated reference), ``"torchao"``, ``"marlin"`` or ``"machete"``.
+        backend: ``"auto"`` (default: the fastest installed real kernel, see :class:`QuantConfig`), ``"torchao"``,
+            ``"marlin"`` or ``"machete"``.
         targets: Globs over module names inside the drafter (``"predictor.*"``, ``"blocks.*"``).
         exclude: Globs removed from ``targets``.
     """

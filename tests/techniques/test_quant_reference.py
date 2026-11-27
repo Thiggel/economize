@@ -16,7 +16,7 @@ from torch import nn
 from economize.techniques.lowrank.factorize import svd_llm_factors, whitening
 from economize.techniques.quant import DraftQuantConfig, IntGrid, gptq_quantize, quantize_draft
 from economize.techniques.quant.awq import apply_scale
-from economize.techniques.quant.backends import FakeQuantBackend
+from references import ReferenceQuantBackend
 
 HAS_TORCHAO = importlib.util.find_spec("torchao") is not None
 
@@ -183,9 +183,9 @@ def test_quantize_draft_restores_every_module_when_a_backend_fails(monkeypatch) 
         if len(calls) == 2:
             raise RuntimeError("kernel conversion failed")
 
-    monkeypatch.setattr(FakeQuantBackend, "apply", failing_apply)
+    monkeypatch.setattr(ReferenceQuantBackend, "apply", failing_apply)
     with pytest.raises(RuntimeError, match="kernel conversion failed"):
-        quantize_draft(modules, DraftQuantConfig(group_size=32, backend="fake"))
+        quantize_draft(modules, DraftQuantConfig(group_size=32, backend="reference"))
     for name, module in modules.items():
         assert torch.equal(module.weight, before[name]), name
         assert module.weight.requires_grad, name
@@ -222,5 +222,5 @@ def test_fp8_summary_reports_a_scale_only_grid() -> None:
     from economize.techniques.quant.model import quantize_modules
 
     summary = quantize_modules(_drafter_linears(), DraftQuantConfig(format="fp8", symmetric=False, group_size=None,
-                                                                    backend="fake"))
+                                                                    backend="reference"))
     assert summary["symmetric"] is True and summary["bits_per_weight"] == pytest.approx(8 + 32 / 64)

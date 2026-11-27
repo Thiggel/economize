@@ -61,15 +61,13 @@ training-free layer skipping (the skip set at export time).
 ## Classification
 
 Classes as in `VLLM_BACKEND.md`: native (SGLang's own model, kernels and arguments after an export), plugin
-(economize's draft model class), densified (served exactly with dense kernels, at the dense model's speed),
-unsupported (refused with `UnsupportedBackendError` and the reason).
+(economize's draft model class), unsupported (refused with `UnsupportedBackendError` and the reason). No technique is
+served densified (multiplied out into dense weights that lose its saving).
 
 | technique | role | level | SGLang path |
 |---|---|---|---|
 | quant (compressed-tensors, marlin, machete, torchao) | weights | native | compressed-tensors checkpoint (SGLang's wNa16 Marlin / fp8 kernels), written by the vLLM serving layer's writer |
-| quant (fake) | weights | densified | the dequantized weights |
-| prune (default 2:4 storage, other patterns) | weights | unsupported | SGLang has no sparse checkpoint format and no 2:4 GEMM, so the pruned model would run at dense cost |
-| prune (`semi_structured=False`, the masked reference) | weights | densified | the masked dense weights |
+| prune (2:4) | weights | unsupported | SGLang has no sparse checkpoint format and no 2:4 GEMM, so the pruned model would run at dense cost |
 | depth_prune | weights | native | the shallower checkpoint, config renumbered |
 | lowrank | weights | unsupported | no plugin point for a factored linear method, so the factors would be multiplied out and the saving lost (vLLM serves them factored) |
 | littlebit | weights | unsupported | no format for the binary factors and no LittleBit GEMM |
@@ -81,7 +79,7 @@ unsupported (refused with `UnsupportedBackendError` and the reason).
 | dflash | drafter | native | `DFLASH` with the z-lab `DFlashDraftModel` checkpoint |
 | vendor_mtp | drafter | native | `NEXTN` with the modules under their vendor names in the target checkpoint (untested on a real checkpoint) |
 | gemma4_assistant | drafter | native | `NEXTN` with the assistant checkpoint |
-| draft_quant | draft option | unsupported | the drafter exports write dense float weights; `backend="fake"` serves the rounded weights dense (densified) |
+| draft_quant | draft option | unsupported | the drafter exports write dense float weights, so the drafter would run at dense cost |
 | early_exit, free, dmtd, layer_skip | drafter | plugin | economize's draft model class under `EAGLE3` (see above); the draft model holds dense copies of its layers, so on a compressed-tensors base only `adaptation="full"` is served |
 | eagle (EAGLE-1/2) | drafter | unsupported | no exporter: official `yuhuili/EAGLE-*` heads run on SGLang's own `EAGLE` algorithm without economize |
 | medusa, hydra | drafter | unsupported | SGLang 0.5.21 has no Medusa-style proposer |
@@ -105,7 +103,7 @@ Every unsupported drafter that vLLM serves names `economize.backends.vllm.servin
 claims first, then `contribute`, then `export` once the base checkpoint exists), so a refusal is raised before any
 file is written. Any number of weight techniques edit the one base checkpoint; at most one KV cache technique and one
 drafter (one `speculative_algorithm` per engine); one owner per server argument. When weight techniques rewrite the
-target, a plugin drafter's own layer copies are taken from the rewritten (densified) base, so the drafter computes
+target, a plugin drafter's own layer copies are taken from the rewritten base, so the drafter computes
 on the weights SGLang serves.
 
 ## Registry

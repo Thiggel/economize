@@ -20,6 +20,7 @@ from economize.techniques.kv_evict import (
 from economize.techniques.kv_evict.policies import keep_top
 from helpers import VOCAB, make_tiny_model, reference_greedy
 from kv_reference import use_reference_eviction
+from references import MaskedPruneConfig
 
 PREFIX, TOTAL = 16, 48
 #: Bytes of one token's K and V over all layers of the tiny model (6 layers, 2 KV heads of width 16, fp32).
@@ -330,9 +331,8 @@ def test_streaming_bytes_count_committed_entries_after_rollback() -> None:
 
 
 def test_eviction_with_prune(calib) -> None:
-    from economize.techniques.prune import PruneConfig
 
-    prune = PruneConfig(method="wanda", sparsity="2:4", semi_structured=False)
+    prune = MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False)
     prompt = _prompts()[0]
     expected = economize.apply(make_tiny_model(), prune, calibration=calib).decode(prompt, 20).tokens
     model = economize.apply(make_tiny_model(), prune, KVEvictConfig(method="h2o", recent=1000), calibration=calib)

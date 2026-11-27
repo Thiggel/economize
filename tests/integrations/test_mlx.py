@@ -78,7 +78,7 @@ def test_quant_level_follows_its_configuration() -> None:
     adapter = MLX.adapter_for("quant")
     assert adapter.level(_quant()) is Support.NATIVE
     assert adapter.level(_quant("int8", symmetric=True, backend="marlin")) is Support.NATIVE
-    assert adapter.level(_quant(backend="fake")) is Support.DENSIFIED
+    assert adapter.level(_quant(backend="reference")) is Support.UNSUPPORTED  # no codes to store
     assert adapter.level(QuantConfig(format="fp8", backend="torchao", group_size=None)) is Support.UNSUPPORTED
     w8a8 = QuantConfig(format="fp8", backend="torchao", fp8_activations=True, group_size=None)
     assert adapter.level(w8a8) is Support.UNSUPPORTED
@@ -190,24 +190,19 @@ def test_quant_codes_dequantize_to_economize_weights(tmp_path: Path, fmt: str, s
     assert not any(f"{name}.weight" in tensors and tensors[f"{name}.weight"].dtype != np.uint32 for name in recorded)
 
 
-def test_fake_quant_is_written_dense_with_a_warning(tmp_path: Path) -> None:
-    model = economize.apply(make_tiny_model(), _quant(backend="fake"))
-    with pytest.warns(SimulatedPathWarning, match="quant"):
-        export = to_mlx(model, tmp_path, dtype="float32")
-    assert export.supports == {"quant": "densified"} and export.simulated
-    assert _load(export.path)["model.layers.0.self_attn.q_proj.weight"].dtype == np.float32
+def test_dequantized_weights_are_refused(tmp_path: Path) -> None:
+    model = economize.apply(make_tiny_model(), _quant(backend="reference"))
+    with pytest.raises(UnsupportedBackendError, match="hold no codes"):
+        to_mlx(model, tmp_path / "out", dtype="float32")
+    assert not (tmp_path / "out").exists()
 
 
 def test_groups_mlx_does_not_have_are_refused(tmp_path: Path) -> None:
-    """A real kernel's codes in a layout MLX cannot store are refused; only the fake reference is written dense."""
+    """A real kernel's codes in a layout MLX cannot store are refused, and nothing offers a dense fallback."""
     model = economize.apply(make_tiny_model(), _quant(group_size=16))
-    with pytest.raises(UnsupportedBackendError, match=r"group_size=16 is not one of MLX's group sizes.*backend='fake'"):
+    with pytest.raises(UnsupportedBackendError, match=r"group_size=16 is not one of MLX's group sizes") as caught:
         to_mlx(model, tmp_path / "real", dtype="float32")
-    reference = economize.apply(make_tiny_model(), _quant(group_size=16, backend="fake"))
-    with pytest.warns(SimulatedPathWarning):
-        export = to_mlx(reference, tmp_path / "fake", dtype="float32")
-    assert export.supports == {"quant": "densified"}
-    assert "quantization" not in json.loads((tmp_path / "fake" / "config.json").read_text())
+    assert "reference" not in str(caught.value) and "fake" not in str(caught.value)
 
 
 def test_mixed_settings_get_per_module_entries() -> None:

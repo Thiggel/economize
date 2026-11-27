@@ -30,6 +30,7 @@ from economize.techniques.dynamic_depth import (
 )
 from economize.techniques.dynamic_depth.calm import SoftmaxConfidence
 from helpers import VOCAB, make_tiny_model, perturb, reference_greedy
+from references import MaskedPruneConfig
 
 PREFIX, TOTAL, LAYERS = 12, 40, 6
 
@@ -388,18 +389,17 @@ def test_trivial_depth_with_jump_is_lossless(config: object) -> None:
 @pytest.mark.parametrize("config", [TRIVIAL[0], TRIVIAL[3], TRIVIAL[4]], ids=_ids)
 def test_depth_with_prune_and_lowrank(config: object, calib) -> None:
     from economize.techniques.lowrank import LowRankConfig
-    from economize.techniques.prune import PruneConfig
 
     prompt = _prompts()[0]
     for weights in (
-        PruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
+        MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
         LowRankConfig(method="svd", compression=0.3),
     ):
         expected = economize.apply(make_tiny_model(), weights, calibration=calib).decode(prompt, 20).tokens
         model = economize.apply(make_tiny_model(), weights, config, calibration=calib)
         assert torch.equal(model.decode(prompt, 20).tokens, expected)
     lossy = economize.apply(
-        make_tiny_model(), PruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
+        make_tiny_model(), MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
         SkipDecodeConfig(min_layers=3, decay=8), calibration=calib,
     )
     result = lossy.decode(prompt, 20)

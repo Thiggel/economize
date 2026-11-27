@@ -12,6 +12,7 @@ import torch
 
 from economize.errors import ConfigError
 from economize.techniques.quant import QuantConfig, hqq_quantize, make_grid, quantize_model, quantize_rtn
+from economize.techniques.quant._reference import dequantized_forward
 
 HAS_CT = importlib.util.find_spec("compressed_tensors") is not None
 
@@ -134,7 +135,7 @@ def test_hqq_config_validation(kwargs: dict, match: str) -> None:
     "kwargs",
     [
         {"backend": "torchao", "group_size": 32},
-        {"backend": "fake"},
+        {"backend": "reference"},
         {"backend": "compressed-tensors", "hqq_integer_zero": True},
     ],
 )
@@ -153,7 +154,7 @@ def test_hqq_model_writes_the_hqq_weights(tiny2, adapter_of, held_out, nll) -> N
     original = copy.deepcopy(tiny2)
     dense = nll(tiny2, held_out)
     adapter = adapter_of(tiny2)
-    summary = quantize_model(adapter, QuantConfig(method="hqq", format="int4", group_size=32, backend="fake"))
+    summary = quantize_model(adapter, QuantConfig(method="hqq", format="int4", group_size=32, backend="reference"))
     assert summary["modules"] == 14
     before = linear_modules(adapter, original.model.layers[0])
     for name, module in linear_modules(adapter, adapter.layer(1)).items():
@@ -176,7 +177,7 @@ def test_integer_zero_hqq_exports_to_compressed_tensors(tmp_path: Path) -> None:
     assert json.loads((tmp_path / "config.json").read_text())["quantization_config"]["format"] == "pack-quantized"
     reloaded = AutoModelForCausalLM.from_pretrained(tmp_path, dtype=torch.float32).eval()
     ids = torch.arange(1, 20)[None]
-    with torch.no_grad():
+    with torch.no_grad(), dequantized_forward():
         torch.testing.assert_close(reloaded(ids).logits, model(ids).logits, atol=1e-5, rtol=1e-5)
 
 
@@ -197,7 +198,7 @@ def test_torchao_tinygemm_runs_hqq_float_zeros(tiny_factory, adapter_of, held_ou
     pytest.importorskip("torchao")
     ids = held_out.cuda()
     models, outputs = [], []
-    for backend in ("fake", "torchao"):
+    for backend in ("reference", "torchao"):
         model = tiny_factory(num_layers=2).to("cuda", torch.bfloat16)
         quantize_model(adapter_of(model), QuantConfig(method="hqq", group_size=32, backend=backend))
         models.append(model)

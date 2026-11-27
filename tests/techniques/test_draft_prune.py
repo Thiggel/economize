@@ -18,8 +18,9 @@ from economize.techniques.early_exit import EarlyExitConfig
 from economize.techniques.prune import check_nm
 from economize.techniques.prune.semi_structured import semi_structured_available
 from helpers import VOCAB, make_tiny_model, perturb, reference_greedy
+from references import MaskedDraftPruneConfig
 
-MASKED = DraftPruneConfig(semi_structured=False)
+MASKED = MaskedDraftPruneConfig(semi_structured=False)
 
 
 class _StubDrafter(Technique):
@@ -49,7 +50,7 @@ def _weights(module: nn.Module) -> dict[str, torch.Tensor]:
 
 def test_config_validation() -> None:
     assert DraftPruneConfig().pattern == "2:4" and DraftPruneConfig().semi_structured
-    assert DraftPruneConfig(n=1, m=4, semi_structured=False).as_prune_config().sparsity == "1:4"
+    assert MaskedDraftPruneConfig(n=1, m=4, semi_structured=False).as_prune_config().sparsity == "1:4"
     for bad in (dict(n=4, m=4), dict(n=0), dict(score="wanda"), dict(score="nope"), dict(n=1, m=4),
                 dict(semi_structured_kernel="nope"), dict(targets=())):
         with pytest.raises(ConfigError):
@@ -62,8 +63,10 @@ def test_technique_metadata() -> None:
     assert DraftPruneTechnique.capabilities == Capability.NONE and DraftPruneTechnique.order == 100
     assert DraftPruneTechnique.weight_storage_for(DraftPruneConfig()) is None  # the base weights are untouched
     assert DraftPruneTechnique.simulation_for(DraftPruneConfig()) is None
-    assert DraftPruneTechnique.simulation_for(MASKED) is not None
-    assert DraftPruneTechnique.simulation_for(DraftPruneConfig(semi_structured_kernel="dense")) is not None
+    assert DraftPruneTechnique.simulation_for(MASKED) is not None  # the test-only masked reference
+    for kwargs in ({"semi_structured_kernel": "dense"}, {"semi_structured": False}, {"n": 4, "m": 8}):
+        with pytest.raises(ConfigError):
+            DraftPruneConfig(**kwargs)  # a user config never keeps masked dense drafter weights
 
 
 def test_attach_prunes_own_maps_and_detach_restores_exactly(tiny2, adapter_of, drafter, attach_context,
@@ -116,7 +119,7 @@ def test_storage_is_checked_before_any_weight_changes(drafter) -> None:
     if semi_structured_available():
         pytest.skip("the fp32 CPU weights are refused only without a usable GPU path")
     before = _weights(drafter)
-    with pytest.raises(ConfigError, match="semi_structured=False"):
+    with pytest.raises(ConfigError, match="needs a CUDA GPU"):
         prune_draft({"a": drafter.predictor[0]}, DraftPruneConfig())
     assert all(torch.equal(p, before[name]) for name, p in drafter.named_parameters())
 

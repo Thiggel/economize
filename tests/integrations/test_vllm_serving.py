@@ -32,10 +32,11 @@ from economize.techniques.jump import JumpConfig
 from economize.techniques.kv_quant.fp8 import FP8KVConfig
 from economize.techniques.lookup.config import LookupConfig
 from economize.techniques.medusa import MedusaConfig
-from economize.techniques.prune.config import DepthPruneConfig, PruneConfig
+from economize.techniques.prune.config import DepthPruneConfig
 from economize.techniques.quant.config import DraftQuantConfig, QuantConfig
 from economize.techniques.suffix_decoding.config import SuffixDecodingConfig
 from helpers import VOCAB, make_tiny_model, perturb
+from references import MaskedPruneConfig
 
 needs_ct = pytest.mark.skipif(importlib.util.find_spec("compressed_tensors") is None, reason="needs compressed-tensors")
 JUMP = JumpConfig(target_layer=2, source_layer=4)
@@ -104,21 +105,20 @@ def test_two_kv_cache_techniques_are_refused(tiny_dir: Path) -> None:
         builder.set_engine("dtype", "bfloat16", owner="b")
 
 
-def test_draft_quant_without_a_drafter_is_refused(tiny_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    model = economize.apply(_base(tiny_dir), JUMP, DraftQuantConfig(backend="fake"))
-    assert check_servable(model) == {"jump": Support.PLUGIN, "draft_quant": Support.DENSIFIED}
-    techniques = dict(model.techniques)
-    techniques.pop("jump")
-    monkeypatch.setattr(serving.PlanBuilder, "techniques", property(lambda self: techniques))
-    with pytest.raises(UnsupportedBackendError, match="none is attached"):
+def test_draft_quant_is_refused(tiny_dir: Path) -> None:
+    """vLLM's drafter formats store dense float weights, so a quantized drafter is refused with the reason."""
+    model = economize.apply(_base(tiny_dir), JUMP, DraftQuantConfig(backend="reference"))
+    with pytest.raises(UnsupportedBackendError, match=r"draft_quant.*dense cost"):
         check_servable(model)
 
 
 def test_quant_levels_and_refusals(tiny_dir: Path) -> None:
     adapter = serving.base.adapter_for("quant")
     fake = economize.apply(_base(tiny_dir), QuantConfig(format="int4", group_size=32,
-                                                        backend="fake")).techniques["quant"]
-    assert adapter.level(fake) is Support.DENSIFIED
+                                                        backend="reference")).techniques["quant"]
+    assert adapter.level(fake) is Support.UNSUPPORTED  # dequantized weights hold no codes
+    with pytest.raises(UnsupportedBackendError, match="has no vLLM export"):
+        adapter.check(fake, serving.PlanBuilder(None, None))
     for backend in ("compressed-tensors", "marlin", "machete", "torchao"):  # codes recorded or read back
         fake.config = QuantConfig(format="int4", group_size=64, backend=backend)
         assert adapter.level(fake) is Support.NATIVE, backend
@@ -131,20 +131,18 @@ def test_quant_levels_and_refusals(tiny_dir: Path) -> None:
 # ---- weights ------------------------------------------------------------------------------------------------------
 
 
-def test_fake_quant_writes_the_dequantized_base(tiny_dir: Path, tmp_path: Path) -> None:
-    model = economize.apply(_base(tiny_dir), QuantConfig(format="int4", group_size=32, backend="fake"))
-    plan = to_vllm(model, tmp_path / "out")
-    assert plan.model == str(tmp_path / "out" / "model") and plan.tokenizer == str(tiny_dir)
-    assert plan.techniques == {"quant": "densified"}
-    torch.testing.assert_close(_base(Path(plan.model))(TOKENS).logits, _logits(model), atol=1e-5, rtol=1e-5)
+def test_dequantized_weights_are_refused(tiny_dir: Path, tmp_path: Path) -> None:
+    model = economize.apply(_base(tiny_dir), QuantConfig(format="int4", group_size=32, backend="reference"))
+    with pytest.raises(UnsupportedBackendError, match="has no vLLM export"):
+        to_vllm(model, tmp_path / "out")
+    assert not (tmp_path / "out" / "model").exists()
 
 
-def test_masked_prune_is_written_dense_and_reloads(tiny_dir: Path, tmp_path: Path) -> None:
-    """The masked reference serves the same function at dense cost (vLLM has no sparse GEMM): densified."""
-    model = economize.apply(_base(tiny_dir), PruneConfig(method="magnitude", sparsity=0.5, semi_structured=False))
-    plan = to_vllm(model, tmp_path / "out")
-    assert plan.techniques == {"prune": "densified"}
-    torch.testing.assert_close(_base(Path(plan.model))(TOKENS).logits, _logits(model), atol=1e-5, rtol=1e-5)
+def test_prune_is_refused(tiny_dir: Path, tmp_path: Path) -> None:
+    """vLLM has no sparse checkpoint format or 2:4 GEMM, so no pruned model is written, not even the dense reference."""
+    model = economize.apply(_base(tiny_dir), MaskedPruneConfig(method="magnitude", sparsity=0.5))
+    with pytest.raises(UnsupportedBackendError, match=r"2:4 GEMM.*dense cost"):
+        to_vllm(model, tmp_path / "out")
 
 
 def test_depth_prune_writes_the_shallower_model(tiny_dir: Path, tmp_path: Path) -> None:
@@ -367,15 +365,10 @@ def test_frspec_around_jump_is_refused(tiny_dir: Path) -> None:
         check_servable(model)
 
 
-def test_jump_with_draft_quant(tiny_dir: Path, tmp_path: Path) -> None:
-    model = economize.apply(_base(tiny_dir), JUMP, DraftQuantConfig(format="int8", backend="fake"))
-    plan = to_vllm(model, tmp_path / "out")
-    assert plan.model == str(tiny_dir)  # the base is unchanged, vLLM loads it from its folder
-    assert plan.techniques == {"jump": "plugin", "draft_quant": "densified"}
-    tensors = load_file(str(tmp_path / "out" / "drafter" / "model.safetensors"))
-    state = model.techniques["jump"].state_dict()
-    for key, value in tensors.items():
-        torch.testing.assert_close(value, state[key.removeprefix("jump.")].float())
+def test_jump_with_draft_quant_is_refused(tiny_dir: Path, tmp_path: Path) -> None:
+    model = economize.apply(_base(tiny_dir), JUMP, DraftQuantConfig(format="int8", backend="reference"))
+    with pytest.raises(UnsupportedBackendError, match="draft_quant"):
+        to_vllm(model, tmp_path / "out")
 
 
 # ---- the plan -----------------------------------------------------------------------------------------------------

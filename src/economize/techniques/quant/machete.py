@@ -15,7 +15,8 @@ vLLM wheel (``torch.ops._C.machete_prepack_B`` and ``machete_mm``); nothing is c
 
 The kernel adds zero points as a per-group shift ``-scale * zero`` in the compute dtype. bf16 has 8 significant bits,
 so for 8-bit zero points (up to 255) the rounded shift moves every weight of a group by up to half a quantization step
-(about 1% of the groups of a random matrix land a whole zero point off), which the ``"fake"`` backend does not do.
+(about 1% of the groups of a random matrix land a whole zero point off), which the test suite's dequantized reference
+does not do.
 Affine int8 is therefore refused; 4-bit zero points (up to 15) stay exact.
 
 Group sizes: ``None`` (one scale per output channel), 64 or 128. Shapes whose input features miss a multiple of 64 or
@@ -23,7 +24,8 @@ whose output features miss a multiple of 128 are zero-padded at conversion, as i
 
 The stored weight is a :class:`MacheteWeight`, the :class:`~.marlin.MarlinWeight` tensor subclass with Machete's
 layout, so ``F.linear`` dispatch, ``.to(dtype)``, CUDA graph capture and :meth:`~.marlin.MarlinWeight.dequantize`
-behave as for Marlin. ``tests/techniques/test_quant_machete.py`` checks every layout against the ``"fake"`` backend.
+behave as for Marlin. ``tests/techniques/test_quant_machete.py`` checks every layout against the test suite's
+dequantized reference.
 """
 
 from __future__ import annotations

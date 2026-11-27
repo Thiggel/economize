@@ -54,18 +54,16 @@ techniques are missing from vLLM but fit one of its plugin points (a general plu
 per token how much of the target runs, which vLLM's batched, CUDA-graph-captured forward does not express. TEAL also
 decides per token (which inputs to zero), but every token still runs every layer, so it fits a linear method (class B).
 
-"Densified" means vLLM serves the technique's numbers exactly (the same logits as economize's HF runtime) with dense
-kernels, so it runs at the dense model's speed.
+No technique is served "densified" (its numbers multiplied out into dense weights, at the dense model's memory and
+speed): a technique whose saving vLLM cannot keep is refused with the reason.
 
 | technique | role | class | vLLM path | status |
 |---|---|---|---|---|
 | quant (compressed-tensors) | weights | A | compressed-tensors checkpoint, vLLM's wNa16 / fp8 kernels | done |
-| quant (fake) | weights | A, densified | the dequantized weights | done |
 | quant (marlin, machete, torchao) | weights | A | the codes are read back from the packed kernel weights (`techniques/quant/readback.py`, one registered `CodeReader` per layout) and written as the same compressed-tensors checkpoint; GPTQ and AWQ are calibrations on any of these backends; W8A8 (`fp8_activations`) is refused | done (the Machete readback needs a Hopper GPU; its tests are pending an H100 run) |
-| prune (default 2:4 storage, other patterns) | weights | A | vLLM 0.30 has no sparse checkpoint format and no 2:4 GEMM, so the pruned model would run at dense cost | refused |
-| prune (`semi_structured=False`, the masked reference) | weights | A, densified | the masked dense weights | densified done |
+| prune (2:4) | weights | A | vLLM 0.30 has no sparse checkpoint format and no 2:4 GEMM, so the pruned model would run at dense cost | refused |
 | depth_prune (ShortGPT, SLEB) | weights | A | the shallower checkpoint, config renumbered | done |
-| lowrank (SVD-LLM) | weights | B | economize's linear method (`quant_method="economize"`, `lowrank` section): each factored map loads `lowrank_down` / `lowrank_up` and runs `x @ down^T @ up^T`, vLLM's fused maps hold factored and dense shards side by side, tensor parallel; multiplied out (densified) next to a compressed-tensors base or a LoRA drafter of the plugin, and for MoE experts; a CT-quantized factor is refused | done |
+| lowrank (SVD-LLM) | weights | B | economize's linear method (`quant_method="economize"`, `lowrank` section): each factored map loads `lowrank_down` / `lowrank_up` and runs `x @ down^T @ up^T`, vLLM's fused maps hold factored and dense shards side by side, tensor parallel. The factors are never multiplied out: lowrank is refused next to a compressed-tensors base (vLLM loads one quantization method per model) or a LoRA drafter of the plugin, for MoE experts (leave them out with `exclude`) and for a CT-quantized factor | done |
 | littlebit | weights | B | no format for the binary factors and no LittleBit GEMM (multiplying them out would lose the saving); a binary GEMM would be a custom quantization method | refused |
 | kv_fp8, kv_fp8_fused | kv cache | A | `kv_cache_dtype` fp8_e4m3 / fp8_e5m2 / fp8_per_token_head, `kv_cache_dtype_skip_layers`; `scale="tensor"` (e4m3 only) writes calibrated `k_scale` / `v_scale` and a compressed-tensors `kv_cache_scheme` | done |
 | kivi, kivi_fused | kv cache | B | economize's `CUSTOM` attention backend (`backends/vllm/kivi/`): vLLM's pages hold only KIVI's packed cell per token and KV head (the `bits`-bit key and value codes, the token's value scales and zero points, and its share of its key group's per-channel scales and zero points), so vLLM sizes its cache from the compact cell and fits about `16 / bits` times the tokens of a 16-bit cache (4x a float32 cache at 4 bits). The newest tokens, which KIVI keeps in full precision, live in a per-request ring outside the pages (`residual_length + 2 (1 + k)` slots per layer and KV head, `k` speculative tokens). Keys are quantized in blocks of `residual_length` once a block is complete and values once they are `residual_length` tokens old, as in HF `kivi`; attention dequantizes the codes in registers and reads the ring for the rest. Both techniques run this one path. Full CUDA graphs; speculative decoding with self-drafters (early exit, layer skip, FREE), whose draft passes write only the ring. Refused: `layers=(...)` subsets (one page size per cache), sliding-window or other non-full layers, head sizes that are not a power of two of at least 16, drafters with attention layers or proposers of their own (EAGLE-3, Medusa, draft models, n-gram lookup), `kv_evict`, `dflash`. Prefix caching and chunked prefill are off. vLLM's `int4_per_token_head` is a different scheme (a Hadamard rotation, one scale and zero point per token and head, no residual) | done |
@@ -82,7 +80,7 @@ kernels, so it runs at the dense model's speed.
 | medusa (own heads) | drafter | A | `method="medusa"`, top-1 chain (no static tree) | done |
 | vendor_mtp | drafter | A | `method="mtp"`, the modules under their vendor names in the target checkpoint | done, untested on a real checkpoint |
 | gemma4_assistant | drafter | A | `method="mtp"` with the assistant model | done |
-| draft_quant | draft option | A | the drafter exports write dense float weights and vLLM has no quantized hidden-state drafter format economize writes; `backend="fake"` serves the rounded weights dense (densified); a separate draft LM takes `quant` itself | refused (fake: densified) |
+| draft_quant | draft option | A | the drafter exports write dense float weights and vLLM has no quantized hidden-state drafter format economize writes, so the drafter would run at dense cost; a separate draft LM takes `quant` itself | refused |
 | early_exit (frozen, LoRA, full; readout or shared head) | drafter | B | economize's draft model plugin through vLLM's eagle3 slot on the V2 runner: the draft step runs the target's own layers 1..r (or the drafter's LoRA-merged or full copies of them), the readout and the LM head; on a compressed-tensors base full copies are served dense (bf16 linears next to the quantized target) and LoRA is refused (its merged copies would be packed codes) | done |
 | kangaroo | drafter | B | the draft model plugin over the target's layers 1..l (EconomizeKangarooEagle3), then the adapter as a vLLM Attention layer of the draft model (`economize_kangaroo.layers.<L>.attn`, its own KV pages): KangarooSpeculator runs the adapter once per verification pass over the target's states after layer l (aux state) to write the adapter K/V of verified tokens, and each draft step writes its own. Under tensor parallelism the adapter's projections are replicated and its attention heads sharded as the target's (`economize.backends.vllm.sharding.HeadShard`), so its KV pages have the target's per-rank shape. Not served: the confidence stop (DecodeConfig.min_confidence; vLLM drafts k tokens); the adapter runs in the engine dtype (bf16), so acceptance may differ slightly from HF's fp32 adapter while the output stays lossless | done |
 | layer_skip | drafter | B | the draft model plugin with the skip set as holes in the layer path (export format 2): the draft step runs the target's own layers outside the skip set and writes KV pages only there, as in HF; a skip set that holds the last layers ends the path early with an identity readout | done |
@@ -129,8 +127,8 @@ Each technique has one adapter, a `VllmTechnique` subclass registered in `VLLM_T
 (`@register_vllm_technique`, or another package's `economize.vllm_techniques` entry point). An adapter declares
 
 * `role`: `WEIGHTS`, `KV_CACHE`, `DRAFTER`, `DRAFT_OPTION` or `FORWARD`;
-* `support`: `NATIVE`, `PLUGIN`, `DENSIFIED` or `UNSUPPORTED` (`level(technique)` refines it per config, e.g. quant
-  with the fake backend is densified);
+* `support`: `NATIVE`, `PLUGIN` or `UNSUPPORTED` (`level(technique)` refines it per config, e.g. quant on a backend
+  without a vLLM export is unsupported);
 * `reason`: what vLLM runs, or why it cannot;
 
 and implements up to three hooks. `check(technique, builder)` refuses a config vLLM cannot serve, `contribute` adds

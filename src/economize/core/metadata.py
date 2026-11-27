@@ -12,8 +12,9 @@ The declaration is the single source of three things:
   :func:`economize.compatible`): two techniques of one exclusive :class:`Family` never combine, an
   :attr:`TechniqueInfo.excludes` entry rejects a family, an :attr:`TechniqueInfo.requires` entry needs one;
 * whether a path only *simulates* a saving (:class:`Simulation`): the technique's effect on the outputs is exact,
-  but the resource it claims to save is still spent (fake quantization keeps the dequantized weights, an evicting
-  cache masks entries it keeps in memory). The recipe warns once per attach (:class:`~economize.SimulatedPathWarning`),
+  but the resource it claims to save is still spent (a dequantized reference keeps dense weights, an evicting
+  cache that masks entries it keeps in memory). The recipe warns once per attach
+  (:class:`~economize.SimulatedPathWarning`),
   and :meth:`EfficientModel.simulations <economize.EfficientModel.simulations>` lists the simulated techniques of a
   model, which a benchmark of memory or speed checks first;
 * the documentation's technique table (field names are stable; new fields get defaults).
@@ -253,8 +254,9 @@ class NamedEntries(Protocol):
 class KernelChoice:
     """The configuration field that selects a technique's kernel, and the registry it names.
 
-    A registry entry whose ``simulation`` attribute is a :class:`Simulation` only simulates the technique (the
-    ``"fake"`` quantization backend); every other entry realizes it. An entry's ``storage`` attribute (a
+    A registry entry whose ``simulation`` attribute is a :class:`Simulation` only simulates the technique (no
+    registered built-in entry does; the test suite registers such references); every other entry realizes it. An
+    entry's ``storage`` attribute (a
     :class:`WeightStorage`) says how a weight kernel leaves the base weights, its ``weight_access`` attribute (a
     :class:`WeightAccess`) which storages a kernel that reads them accepts.
     """

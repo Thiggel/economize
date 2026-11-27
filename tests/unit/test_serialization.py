@@ -228,7 +228,7 @@ def test_reloading_a_calibrated_technique_checks_its_calibration(tiny_factory, t
     def tokens(seed: int) -> torch.Tensor:
         return torch.randint(0, 100, (8, 32), generator=torch.Generator().manual_seed(seed))
 
-    config = QuantConfig(format="int4", method="gptq", group_size=32, backend="fake")
+    config = QuantConfig(format="int4", method="gptq", group_size=32, backend="reference")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", economize.SimulatedPathWarning)
         economize.save(economize.apply(tiny_factory(), config, calibration=tokens(0)), tmp_path)

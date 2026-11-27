@@ -43,7 +43,7 @@ def write_linear_config(path: Path, sections: Mapping[str, Mapping[str, object]]
         if existing.get("quant_method") != QUANT_METHOD and not _kv_only(existing):
             raise UnsupportedBackendError(
                 f"the served checkpoint is quantized with {existing.get('quant_method')!r}; vLLM loads one "
-                f"quantization method per model, so {', '.join(sections)} serve dense (or densified) weights only")
+                f"quantization method per model, so {', '.join(sections)} serve dense weights only")
         if existing.get("kv_cache_scheme") is not None:
             linear["kv_cache_scheme"] = existing["kv_cache_scheme"]
     config["quantization_config"] = linear

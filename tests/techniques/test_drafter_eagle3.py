@@ -28,6 +28,7 @@ from economize.techniques.eagle3.formats import (
 )
 from economize.train import DistillKL, ObjectiveModule, default_objective, fit
 from helpers import PROMPT_LEN, VOCAB, make_tiny_model, perturb, reference_greedy
+from references import MaskedPruneConfig
 
 LAYERS = 6
 HIDDEN = 64
@@ -374,10 +375,10 @@ def test_save_and_load_round_trip(trained: SimpleNamespace, variant: str, tmp_pa
 
 
 def test_eagle3_on_a_pruned_model_equals_its_greedy(trained: SimpleNamespace, calib: torch.Tensor) -> None:
-    from economize.techniques.prune import PruneConfig
 
     base = make_tiny_model()
-    model = economize.apply(base, PruneConfig(method="wanda", sparsity="2:4", semi_structured=False), Eagle3Config(),
+    masked = MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False)
+    model = economize.apply(base, masked, Eagle3Config(),
                          decoding=DecodeConfig(cycle_length=4), calibration=calib)
     assert list(model.techniques) == ["prune", "eagle3"]
     model.techniques["eagle3"].load_state_dict(trained.model.techniques["eagle3"].state_dict())

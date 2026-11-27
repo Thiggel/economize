@@ -34,7 +34,6 @@ Through the recipe, with the calibration data passed to `economize.apply`:
 
 ```python
 import economize
-from economize.techniques.prune import PruneConfig
 from economize.techniques.quant import QuantConfig
 
 # 128 sequences of 2048 tokens, as in the papers (WikiText-2 or C4)
@@ -43,11 +42,14 @@ calibration = ids[: 128 * 2048].view(128, 2048)
 
 model = economize.apply(
     hf_model,
-    PruneConfig(method="wanda", sparsity="2:4", semi_structured=False),   # masks kept for the quantizer
-    QuantConfig(format="int4", method="gptq", group_size=128),            # best installed int4 kernel
+    QuantConfig(format="int4", method="gptq", group_size=128),  # best installed int4 kernel
     calibration=calibration,
 )
 ```
+
+`prune` stays out of this stack as well: its 2:4 semi-structured tensors cannot be quantized afterwards, so
+`economize.apply` refuses `prune` next to `quant` or `lowrank`, and `economize.incompatibility("prune", "quant")`
+gives the reason.
 
 TEAL stays out of this stack: its sparse Triton kernel reads dense floating-point weights, so `economize.apply`
 refuses it next to packed int4 or 2:4 sparse weights, and `economize.incompatibility("teal", "quant")` gives the
@@ -108,32 +110,30 @@ generative tasks degrade more (r). SLEB compares iterative removal against one-s
 ```python
 from economize.techniques.prune import PruneConfig, prune_model
 
-masked = dict(semi_structured=False)  # masked dense weights: the simulated reference
-prune_model(adapter, PruneConfig(method="wanda", sparsity=0.5, **masked), batches)  # unstructured, per output row
-prune_model(adapter, PruneConfig(method="sparsegpt", sparsity="4:8", **masked), batches)  # N:M, any "n:m"
-prune_model(adapter, PruneConfig(method="magnitude", sparsity=0.5, **masked))       # data-free baseline
+prune_model(adapter, PruneConfig(method="wanda"), batches)      # 2:4, scores from the calibration batches
+prune_model(adapter, PruneConfig(method="sparsegpt"), batches)  # 2:4 with the OBS weight update
+prune_model(adapter, PruneConfig(method="magnitude"))           # data-free baseline
 ```
 
-* `wanda` scores `|W_ij| * ||X_j||_2` and keeps the largest scores in every output row (or every group of `m`
-  inputs for N:M). The test checks the mask against this formula entry by entry.
+* `wanda` scores `|W_ij| * ||X_j||_2` and keeps the largest scores in every group of `m` inputs. The test checks the mask against this formula entry by entry.
 * `sparsegpt` follows the reference: per block of 128 columns, the OBS mask from `w^2 / [H^-1]_jj^2` and the
   Cholesky-based update of the remaining weights, with dampening `percdamp * mean(diag H)`. The test checks that its
   output error is below magnitude pruning on correlated inputs.
-* `magnitude` keeps the largest `|W|` per row.
+* `magnitude` keeps the largest `|W|` per group.
 
 Storage (`semi_structured`): the default (`None`) with the default `sparsity="2:4"` converts every pruned map into
 `torch.sparse.SparseSemiStructuredTensor` (cuSPARSELt / CUTLASS). That needs CUDA compute capability 8.0 or newer
 (A100, A6000, L40, H100) and fp16 or bf16 weights, and pruning refuses other devices before it changes a weight.
-Unstructured and other N:M patterns have no sparse kernel, so they are refused unless `semi_structured=False` asks
-for the reference explicitly: the pruned weights stay zeros in the dense tensor, the model runs anywhere with the
-method's quality and no speed-up, and `economize.backend_support` reports it as simulated. On data-center GPUs (A100, H100)
+Unstructured and other N:M patterns have no sparse kernel, and `semi_structured=False` would keep the zeros in the
+dense tensor, so both are refused when the config is built: masked dense weights cost the dense model's memory and
+time. On data-center GPUs (A100, H100)
 the sparse tensor-core GEMM is about 1.1-1.6x faster than the dense one at large token counts (prefill, verification
 of long drafts, batched serving) and close to 1x at batch-1 decoding, where the GEMV is bound by the bytes of values
 plus metadata. On workstation GPUs the default cuSPARSELt GEMM can be slower than dense: on an A6000 (sm86) it ran
 Llama-7B-sized maps at 0.5-0.7x of the dense speed with 4096 tokens and 0.25x with one, so there the memory saving is
-the gain and `semi_structured_kernel="auto"` keeps the faster dense or CUTLASS kernel per shape. Sparse
-tensors cannot be factorized or quantized afterwards, so `check_compatible` rejects sparse storage (the default)
-together with `lowrank` or `quant`; combine those with `semi_structured=False`.
+the gain and `semi_structured_kernel="auto"` keeps the faster of cuSPARSELt and CUTLASS per shape. Sparse
+tensors cannot be factorized or quantized afterwards, so `check_compatible` rejects `prune` together with
+`lowrank` or `quant`.
 
 Paper numbers (r) (WikiText-2 perplexity, LLaMA-7B, dense 5.68; Wanda Table 3): magnitude / SparseGPT / Wanda give
 17.29 / 7.22 / 7.26 at 50% unstructured and 42.13 / 11.00 / 11.53 at 2:4. The two calibrated methods are within
@@ -192,13 +192,13 @@ compressed-tensors' `calculate_qparams` / `fake_quantize` bit for bit, and the e
 `NVFP4PackedCompressor` / `MXFP4PackedCompressor` write (both tested). `bits_per_weight` is 4.5 (nvfp4) and 4.25
 (mxfp4). Weights only: FP4 activations (NVFP4 W4A4) are not implemented.
 
-The FP4 formats run on the `fake` and `compressed-tensors` backends (dequantized weights in the model, so the
-`transformers` path saves neither memory nor time and is declared simulated). The compressed-tensors export is the
-real path: vLLM 0.30 loads it as `CompressedTensorsW4A4Fp4` / `CompressedTensorsW4A4Mxfp4` in weight-only (W4A16)
+The FP4 formats have no PyTorch kernel in economize: they quantize on the `compressed-tensors` backend, which is
+export-only and refuses to run the model in PyTorch (it holds dequantized weights next to the codes; only the
+calibration passes of techniques stacked on it in `economize.apply` run them). The
+compressed-tensors export is the real path: vLLM 0.30 loads it as `CompressedTensorsW4A4Fp4` / `CompressedTensorsW4A4Mxfp4` in weight-only (W4A16)
 mode. Before Blackwell (sm100), including on A100 and H100, these run on `MarlinNvFp4LinearKernel` /
-`MarlinMxFp4LinearKernel`, which dequantize to 16 bits inside the GEMM: the weight memory saving is real and the
-latency is not FP4's, so `backend_support` declares the vLLM latency simulated, and economize reports no FP4 timing
-measured before Blackwell. FP4 tensor-core GEMMs (CUTLASS / FlashInfer `fp4_gemm`) need sm100. SGLang 0.5.21
+`MarlinMxFp4LinearKernel`, which dequantize to 16 bits inside the GEMM: the weight memory saving and the 4-bit weight reads are real,
+the arithmetic is not FP4's, and economize reports no FP4 tensor-core timing measured before Blackwell. FP4 tensor-core GEMMs (CUTLASS / FlashInfer `fp4_gemm`) need sm100. SGLang 0.5.21
 serves NVFP4 only as W4A4 on sm100 and MXFP4 only in MoE layers, so its adapter refuses both formats. The
 integer-zero kernels (`marlin`, `machete`, `torchao`) and `hqq` refuse FP4 when the config is built.
 
@@ -228,8 +228,7 @@ export_compressed_tensors(model, "out/")      # vllm serve out/ -> CompressedTen
   (`hqq_lp_norm=0.7`, `hqq_beta=10`, at most `hqq_iters=20` steps, stopping when the mean error of the whole
   tensor stops falling), with the scales fixed. Codes, zero points and dequantized weights equal those of the
   official `hqq` 0.2.8 package (`Quantizer.quantize(..., optimize=True)`, its fp32 CPU path) bit for bit for 2, 3,
-  4 and 8 bits (tested when `hqq` is installed). The zero points are real numbers, so `hqq` runs on the `fake`
-  backend and on torchao int4 (tinygemm stores a float zero per group). Backends with integer zero points
+  4 and 8 bits (tested when `hqq` is installed). The zero points are real numbers, so `hqq` runs on torchao int4 (tinygemm stores a float zero per group). Backends with integer zero points
   (`compressed-tensors`, `marlin`, `machete`, torchao int8) refuse it unless `hqq_integer_zero=True`, which rounds
   the final zero points and re-rounds the codes (a deviation from the reference) so that the result exports to
   compressed-tensors and serves on vLLM's Marlin / Machete W4A16 kernels. A method declares real zero points
@@ -247,8 +246,8 @@ export_compressed_tensors(model, "out/")      # vllm serve out/ -> CompressedTen
 
 Activations (`activations=`): with a scheme from `ACTIVATION_SCHEMES` the inputs of every quantized map are
 quantized too, dynamically per token with a symmetric absmax scale. `int8` divides by 127 (vLLM's
-`scaled_int8_quant`), `fp8` by 448 with e4m3 codes, and `int4` by 7 (QuaRot's W4A4, no H100 kernel). The `fake` and
-`compressed-tensors` backends simulate the scheme with a forward pre-hook; the torchao int8 backend multiplies
+`scaled_int8_quant`), `fp8` by 448 with e4m3 codes, and `int4` by 7 (QuaRot's W4A4, no H100 kernel). The compressed-tensors export
+declares the scheme for the serving engine; the torchao int8 backend multiplies
 int8 by int8 with `torch._int_mm` (its tensor divides by 127.5, the same convention as transformers'
 compressed-tensors emulation; tested). The compressed-tensors export declares `input_activations` (`strategy:
 token`, `dynamic: true`) with format `int-quantized` (int8) or `float-quantized` (fp8). vLLM 0.30 serves int8 W8A8
@@ -261,7 +260,7 @@ Backends (`backend=`):
 | backend | storage | speed | hardware |
 |---|---|---|---|
 | `auto` (default) | the best installed real kernel: `machete`, `marlin`, `cutlass` (vLLM's kernels), `triton`, then `torchao`, the first that stores the format on this device; the summary key `kernel` names it, and with none installed the error names the extras to install (`economize[vllm]`, `economize[quant]`) | that kernel's | that kernel's |
-| `fake` | dequantized weights in the model dtype (the explicit simulated reference) | none (quality reference) | any |
+| `compressed-tensors` | packed codes for the export, next to dequantized weights | export-only: running the model in PyTorch is refused; serve the export with vLLM or SGLang | any (export) |
 | `triton` | 8-bit codes with fp32 scales (`TritonWeight`); int8 per channel or groups of 32-256 with or without zero points, weight-only fp8 | a Triton GEMM that decodes the codes in registers for inputs of up to 64 rows (decoding, verification), so eager CUDA-graph decoding reads half the weight bytes; longer inputs dequantize and call the dense GEMM | CUDA sm80+, bf16 or fp16 |
 | `torchao`, int8 | `Int8Tensor` | about 2x fewer weight bytes; the scaled GEMM fuses only under `torch.compile` | any CUDA GPU, CPU |
 | `torchao`, int8 + `activations="int8"` | `Int8Tensor` with per-row activation quantization | int8 x int8 `torch._int_mm` (W8A8) | CUDA sm75+, CPU |
@@ -269,7 +268,7 @@ Backends (`backend=`):
 | `torchao`, fp8 | `Float8Tensor` | weight-only: memory only; `fp8_activations=True`: row-wise `_scaled_mm` | `_scaled_mm` needs sm89+ (L40, 4090, H100) |
 
 The torchao tensors are built from the codes the method chose, so a GPTQ or AWQ model runs on the same kernels as
-RTN, and its outputs equal the `fake` backend to within 1e-4 (tested). A new backend (Marlin, bitsandbytes, a vLLM
+RTN, and its outputs equal the dequantized weights of the same codes to within 1e-4 (tested). A new backend (Marlin, bitsandbytes, a vLLM
 export) is one `QuantBackend` subclass registered in `QUANT_BACKENDS`; it joins the `auto` choice when it is also
 registered in `AUTO_QUANT_CANDIDATES` with a priority.
 
@@ -284,7 +283,7 @@ Paper numbers (r) (WikiText-2 perplexity, Llama-2-7B, fp16 5.47; AWQ Table 4): I
 INT3 g128 RTN 6.66, GPTQ 6.43, AWQ 6.24. GPTQ reports 3.25x (A100) and 4.5x (A6000) end-to-end speed-ups for
 OPT-175B at 3 bits with its own kernel, and AWQ reports more than 3x over Hugging Face fp16 with TinyChat kernels (r).
 gpt-fast reports roughly 1.5x (int8) and 1.9x (int4) over compiled bf16 for batch-1 decoding of Llama-2-7B on an
-A100 with these torchao kernels (r). Those speed-ups need fused low-bit kernels; the `fake` backend has none.
+A100 with these torchao kernels (r). Those speed-ups need fused low-bit kernels.
 
 ## Hadamard rotations: `rotate`
 
@@ -322,7 +321,7 @@ Serving. vLLM: value rotations are plain weights. An online rotation of a compre
 `transform_config` (one `hadamard` scheme per block size, `location="input"`, `head_dim` = block) with the `+-1`
 matrix under `<map>.economize_h<block>_input.weight`; vLLM's compressed-tensors `HadamardTransform` runs it with
 `vllm._custom_ops.hadacore_transform` (sm80+, `tensor_parallel_size=1` only in vLLM 0.30) before the quantized
-GEMM. Online rotations of dense maps (`quant` backend `fake`) are folded back into `W H H = W`. Online rotations of
+GEMM. Online rotations of maps without `quant` are folded back into `W H H = W`. Online rotations of
 maps vLLM fuses (`q/k/v_proj`, `gate/up_proj`) are refused. SGLang reads no `transform_config`: it serves value
 rotations and folded maps, and refuses online rotations of quantized maps. A plain transformers reload of the
 compressed-tensors export ignores `transform_config` (transformers 5.18 drops the transform weights as unexpected
@@ -606,10 +605,10 @@ model = economize.apply(hf_model, Eagle3Config(), DraftPruneConfig(semi_structur
 
 The pruning counterpart of `draft_quant`, and lossless for the same reason. It selects the same modules, keeps the
 `n` largest magnitudes of every `m` consecutive input weights (2:4 by default) and stores each map as a 2:4
-semi-structured tensor on a CUDA GPU of sm80 or newer; `semi_structured=False` keeps the masked dense weights. Maps
-whose input width is not a multiple of `m` stay dense. At batch 1 a draft step is bound by memory traffic and the
-sparse GEMM gains mostly on wide MLP projections; `"auto"` times each shape and keeps a map dense when the sparse
-kernel is slower. `detach()` restores the drafter's weights bit for bit.
+semi-structured tensor on a CUDA GPU of sm80 or newer; other patterns and `semi_structured=False` are refused,
+since masked dense weights save the drafter no time. Maps whose input width is not a multiple of `m` stay dense
+(unpruned). At batch 1 a draft step is bound by memory traffic and the sparse GEMM gains mostly on wide MLP
+projections; `"auto"` times cuSPARSELt and CUTLASS on each shape and keeps the faster one. `detach()` restores the drafter's weights bit for bit.
 
 ## Combining
 

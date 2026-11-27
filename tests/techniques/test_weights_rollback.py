@@ -17,7 +17,8 @@ from torch import nn
 
 from economize.techniques._weights import WeightTransaction, replace_module
 from economize.techniques.quant import QuantConfig, quantize_model
-from economize.techniques.quant.backends import QUANT_BACKENDS, FakeQuantBackend, QuantBackend
+from economize.techniques.quant.backends import QUANT_BACKENDS, QuantBackend
+from references import MaskedPruneConfig, ReferenceQuantBackend
 
 
 def _state(model: nn.Module) -> tuple[dict[str, torch.Tensor], dict[str, bool], dict[str, type]]:
@@ -88,7 +89,7 @@ def test_offload_replaced_is_a_no_op_for_cpu_modules() -> None:
 
 
 def test_prune_model_restores_every_weight_when_a_layer_fails(tiny_factory, adapter_of, monkeypatch) -> None:
-    from economize.techniques.prune import PRUNE_METHODS, PruneConfig, prune_model
+    from economize.techniques.prune import PRUNE_METHODS, prune_model
 
     model = tiny_factory(num_layers=3)
     before = _state(model)
@@ -104,7 +105,7 @@ def test_prune_model_restores_every_weight_when_a_layer_fails(tiny_factory, adap
 
     monkeypatch.setattr(method, "prune", flaky)
     with pytest.raises(FloatingPointError):
-        prune_model(adapter_of(model), PruneConfig(method="magnitude", sparsity=0.5, semi_structured=False))
+        prune_model(adapter_of(model), MaskedPruneConfig(method="magnitude", sparsity=0.5))
     _assert_same(model, before)
 
 
@@ -160,7 +161,7 @@ def test_restore_draft_restores_parameter_type_and_requires_grad() -> None:
     modules["b"].weight.requires_grad_(False)
     root = nn.ModuleDict(modules)
     before = _state(root)
-    snapshot = quantize_draft(modules, DraftQuantConfig(group_size=32, backend="fake"))
+    snapshot = quantize_draft(modules, DraftQuantConfig(group_size=32, backend="reference"))
     assert snapshot.summary["modules"] == 2 and not modules["a"].weight.requires_grad
     modules["a"].weight = nn.Parameter(modules["a"].weight.detach() + 1, requires_grad=False)  # e.g. a kernel swap
     restore_draft(snapshot)
@@ -216,10 +217,10 @@ def test_quantize_model_restores_every_weight_when_a_conversion_fails(
         if len(calls) == 9:
             raise RuntimeError("kernel conversion failed")
 
-    monkeypatch.setattr(FakeQuantBackend, "apply", failing_apply)
+    monkeypatch.setattr(ReferenceQuantBackend, "apply", failing_apply)
     batches = list(calib[:2].split(1))
     with pytest.raises(RuntimeError, match="kernel conversion failed"):
-        quantize_model(adapter_of(model), QuantConfig(method=method, group_size=32, backend="fake"), batches)
+        quantize_model(adapter_of(model), QuantConfig(method=method, group_size=32, backend="reference"), batches)
     assert len(calls) == 9
     _assert_restored(model, before, grads)
 
@@ -241,7 +242,7 @@ def test_quantize_model_restores_weights_when_a_method_fails(tiny_factory, adapt
 
     monkeypatch.setattr(method, "quantize_layer", flaky)
     with pytest.raises(FloatingPointError):
-        quantize_model(adapter_of(model), QuantConfig(method="rtn", group_size=32, backend="fake"))
+        quantize_model(adapter_of(model), QuantConfig(method="rtn", group_size=32, backend="reference"))
     _assert_restored(model, before, grads)
 
 

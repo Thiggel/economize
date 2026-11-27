@@ -19,7 +19,6 @@ from economize import TechniqueConfig
 from economize.techniques.dflash import DFlashConfig
 from economize.techniques.draft_model import DraftModelConfig
 from economize.techniques.draft_model_hier import HierDraftModelConfig
-from economize.techniques.draft_prune import DraftPruneConfig
 from economize.techniques.draft_with import DraftWith
 from economize.techniques.duo_attention import DuoAttentionConfig
 from economize.techniques.dynamic_depth import (
@@ -57,7 +56,7 @@ from economize.techniques.minference import MInferenceConfig
 from economize.techniques.mlp_sparsity import CatsConfig, DejaVuConfig
 from economize.techniques.pard import PardConfig
 from economize.techniques.placed_draft import PlacedDraftModelConfig
-from economize.techniques.prune import DepthPruneConfig, PruneConfig
+from economize.techniques.prune import DepthPruneConfig
 from economize.techniques.quant import DraftQuantConfig, QuantConfig
 from economize.techniques.quest import QuestConfig
 from economize.techniques.redrafter import RedrafterConfig
@@ -72,6 +71,7 @@ from economize.techniques.union import UnionConfig
 from economize.techniques.vendor_mtp import VendorMTPConfig
 from economize.techniques.width_prune import WidthPruneConfig
 from helpers import VOCAB, make_tiny_model
+from references import MaskedDraftPruneConfig, MaskedPruneConfig
 
 #: Techniques that need another model than the tiny Qwen2, with the test module that covers them.
 ELSEWHERE = {"gemma4_assistant": "tests/techniques/test_drafter_gemma4_assistant.py (drafts for Gemma-4 only)"}
@@ -126,8 +126,9 @@ _SPECIMENS: dict[str, Callable[[Path], TechniqueConfig]] = {
         model=_draft_lm(a), inner=(JumpConfig(target_layer=1, source_layer=3),), dtype="float32"
     ),
     "draft_with": lambda _: DraftWith(TealConfig(allocation="uniform", backend="dense")),
-    "draft_prune": lambda _: DraftPruneConfig(semi_structured=False),  # the masked dense reference runs on CPU
-    "draft_quant": lambda _: DraftQuantConfig(group_size=None, backend="fake"),  # per channel: the maps are 64 wide
+    "draft_prune": lambda _: MaskedDraftPruneConfig(semi_structured=False),  # the masked dense reference runs on CPU
+    # per channel: the maps are 64 wide
+    "draft_quant": lambda _: DraftQuantConfig(group_size=None, backend="reference"),
     "duo_attention": lambda _: DuoAttentionConfig(pattern=((0.9, 0.1),) * 6, sinks=2, recent=4),
     "eagle": lambda _: EagleConfig(),
     "eagle3": lambda _: Eagle3Config(),
@@ -161,8 +162,8 @@ _SPECIMENS: dict[str, Callable[[Path], TechniqueConfig]] = {
     "mod": lambda _: MoDConfig(),
     "pard": lambda a: PardConfig(model=_draft_lm(a), mask_token_id=VOCAB - 1),
     "placed_draft_model": lambda a: PlacedDraftModelConfig(model=_draft_lm(a), device="cpu"),
-    "prune": lambda _: PruneConfig(sparsity=0.5, semi_structured=False),  # the masked reference: no CPU sparse kernel
-    "quant": lambda _: QuantConfig(group_size=None, backend="fake"),  # CPU reference; per-channel fits any width
+    "prune": lambda _: MaskedPruneConfig(sparsity=0.5),  # the masked reference: no CPU sparse kernel
+    "quant": lambda _: QuantConfig(group_size=None, backend="reference"),  # CPU reference; per-channel fits any width
     "quest": lambda _: QuestConfig(page_size=16, token_budget=32, dense_layers=0),
     "redrafter": lambda _: RedrafterConfig(),
     "rest": lambda a: RestConfig(datastore=_datastore(a), max_span=4),

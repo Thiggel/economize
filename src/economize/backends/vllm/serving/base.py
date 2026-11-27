@@ -202,7 +202,8 @@ class VllmTechnique:
         ``None`` (the default) when it accepts economize's linear method in their place.
 
         A technique that writes the base in a quantized format, or that loads dense weights into copies of the
-        target's layers, answers with its reason; ``lowrank`` then serves its factored maps multiplied out.
+        target's layers, answers with its reason; ``lowrank`` then refuses the plan rather than multiply its
+        factors out.
         """
         return None
 
@@ -248,7 +249,7 @@ class PlanBuilder:
         out_dir: Output folder (``None`` while only checking).
         num_speculative_tokens: Draft tokens per verification.
         sampling: Draft by sampling (see :func:`economize.backends.vllm.speculative_config`).
-        dense: Weight overrides of the base state dict (densified factored or sparse modules), by module name.
+        dense: Weight overrides of the base state dict (merged LoRA, folded rotations), by module name.
         config_edits: Edits of the base ``config.json``.
         weight_writer: Writes the base checkpoint (a quantized format); ``None`` writes ``save_pretrained``.
         rewrite_base: Whether the base must be written at all (else vLLM loads the model's ``name_or_path``).
@@ -422,8 +423,8 @@ class PlanBuilder:
     @staticmethod
     def _one_method(writer: str, linear: str) -> str:
         return (f"{writer!r} writes the base in a quantized format and {linear} needs economize's linear method; "
-                "vLLM loads one quantization method per model. Quantize with backend='fake' (served densified) or "
-                f"serve {linear} on the dense weights")
+                f"vLLM loads one quantization method per model. Serve {linear} on the dense weights, or the "
+                "quantized model without it")
 
     def add_linear_section(self, section: str, payload: Mapping[str, object], *, owner: str) -> None:
         """Add ``section`` to the ``quantization_config`` of economize's linear method (written with the base).

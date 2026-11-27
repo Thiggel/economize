@@ -141,11 +141,10 @@ def test_a_quantized_base_is_refused(tiny_dir: Path) -> None:
         check_servable(model)
 
 
-def test_fake_quantization_is_served_with_teal(tiny_dir: Path, tmp_path: Path) -> None:
-    model = _teal(tiny_dir, QuantConfig(format="int4", group_size=32, backend="fake"))
-    plan = to_vllm(model, tmp_path / "out")
-    assert plan.techniques == {"quant": "densified", "teal": "plugin"}
-    assert _quantization(plan)["quant_method"] == QUANT_METHOD
+def test_dequantized_weights_are_refused_with_teal(tiny_dir: Path) -> None:
+    model = _teal(tiny_dir, QuantConfig(format="int4", group_size=32, backend="reference"))
+    with pytest.raises(UnsupportedBackendError, match="quant"):
+        check_servable(model)
 
 
 def test_calibrated_kv_scales_join_the_linear_config(tiny_dir: Path, tmp_path: Path) -> None:

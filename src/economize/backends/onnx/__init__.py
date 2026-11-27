@@ -8,7 +8,7 @@ Install with ``pip install economize[onnx]``::
     tokens = load_onnx(export).generate(input_ids, max_new_tokens=32)
 
 The runtime follows the design of the serving backends: :data:`ONNX` holds one adapter per technique (registry
-``economize.onnx_techniques``) with a support level (``native``, ``densified`` or ``unsupported`` with the reason),
+``economize.onnx_techniques``) with a support level (``native`` or ``unsupported`` with the reason),
 and :func:`economize.backend_support` reads it under the name ``"onnx"``. Importing this package imports neither
 ``onnx`` nor ``onnxruntime``.
 """

@@ -176,7 +176,7 @@ def test_model_matches_fake_quantization(tiny_factory, adapter_of, held_out, kwa
         return model
 
     tokens = held_out.cuda()
-    fake = quantized("fake")
+    fake = quantized("reference")
     fake_bf16 = fake(tokens).logits
     reference = fake.float()(tokens).logits
     model = quantized("machete")
@@ -197,7 +197,7 @@ def test_draft_quantization_and_restore() -> None:
     fake = {name: nn.Linear(m.in_features, m.out_features, device="cuda") for name, m in modules.items()}
     for name, m in fake.items():
         m.load_state_dict(modules[name].state_dict())
-    quantize_draft(fake, DraftQuantConfig(group_size=None, backend="fake"))
+    quantize_draft(fake, DraftQuantConfig(group_size=None, backend="reference"))
     snapshot = quantize_draft(modules, DraftQuantConfig(group_size=None, backend="machete"))
     assert all(isinstance(m.weight, MacheteWeight) for m in modules.values())
     out = modules["b"](modules["a"](x))

@@ -5,7 +5,7 @@
 
 Weight transforms apply first, then the drafter trains on the compressed model it will draft for. Decoding is
 lossless with respect to the compressed model: the drafter changes the speed, the weight and KV techniques change
-the output.
+the output. The int4 and int8 kernels need a CUDA GPU; on a CPU the script factorizes the weights (SVD-LLM) instead.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 import economize
 from economize.techniques.eagle3 import Eagle3Config
 from economize.techniques.kv_quant import KIVIConfig
-from economize.techniques.prune import PruneConfig
+from economize.techniques.lowrank import LowRankConfig
 from economize.techniques.quant import DraftQuantConfig, QuantConfig
 from economize.train import fit, fixed_windows
 
@@ -43,13 +43,14 @@ def main() -> None:
     n, s = map(int, args.calibration.split("x"))
     calibration = fixed_windows(args.data / "train.bin", n, s)
 
+    gpu = args.device.startswith("cuda")
     model = economize.apply(
         base,
-        PruneConfig(method="wanda", sparsity="2:4"),                    # 2:4 sparse weights
-        QuantConfig(format="int4", method="gptq", group_size=128),       # then int4 GPTQ
+        QuantConfig(format="int4", method="gptq", group_size=128) if gpu  # int4 GPTQ base weights
+        else LowRankConfig(method="svd_llm", compression=0.2),            # factored base weights on a CPU
         KIVIConfig(bits=4),                                               # 4-bit KV cache
         Eagle3Config(),                                                   # an EAGLE-3 drafter
-        DraftQuantConfig(format="int8"),                                 # int8 weights for the drafter only
+        *([DraftQuantConfig(format="int8")] if gpu else []),              # int8 weights for the drafter only
         calibration=calibration,
         decoding=economize.DecodeConfig(cycle_length=6, min_confidence=0.3),
     )

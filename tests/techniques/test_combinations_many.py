@@ -20,16 +20,16 @@ import economize
 from economize import DecodeConfig, TechniqueConfig
 from economize.techniques.draft_model import DraftModelConfig
 from economize.techniques.early_exit import EarlyExitConfig
-from economize.techniques.prune import PruneConfig
 from economize.techniques.quant import DraftQuantConfig, QuantConfig
 from helpers import VOCAB, make_tiny_model, reference_greedy
+from references import MaskedPruneConfig
 
 NEW = 24
 
 
 def _weights() -> list[TechniqueConfig]:
-    return [PruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
-            QuantConfig(group_size=64, backend="fake")]
+    return [MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
+            QuantConfig(group_size=64, backend="reference")]
 
 
 def _apply(*configs: TechniqueConfig) -> economize.EfficientModel:
@@ -62,7 +62,9 @@ def _prompts() -> list[torch.Tensor]:
 def test_a_recipe_decodes_its_compressed_model_exactly(compressed: economize.EfficientModel, draft_dir: str,
                                                        drafting: str) -> None:
     drafters: dict[str, list[TechniqueConfig]] = {
-        "early_exit+draft_quant": [EarlyExitConfig(exit_layer=3), DraftQuantConfig(group_size=None, backend="fake")],
+        "early_exit+draft_quant": [
+            EarlyExitConfig(exit_layer=3), DraftQuantConfig(group_size=None, backend="reference"),
+        ],
         "early_exit": [EarlyExitConfig(exit_layer=3)],
         "draft_model": [DraftModelConfig(model=draft_dir)],
     }

@@ -132,7 +132,7 @@ int4 tinygemm tests need a CUDA GPU with compute capability 8.0 or newer.
 ### Serving with vLLM
 
 `tests/integrations/test_vllm_serving.py` (CPU, no vLLM): reloads every written target with `transformers` and
-compares its logits with the economize HF runtime (fake quant, unstructured prune, depth prune), checks the
+compares its logits with the economize HF runtime (lowrank, depth prune), checks the
 engine and speculative fields against vLLM 0.30's names, the FR-Spec d2t / t2d arithmetic of `llama_eagle3.py`, every
 refusal, the plan round trip and the open-closed override. The exporters' own tests (`test_vllm_eagle3_export.py`,
 `test_vllm_medusa_export.py`, `test_vllm_export.py`) and the GPU tests (`test_vllm_gpu.py`) cover vLLM itself.
@@ -251,7 +251,7 @@ methods instead of approximating them. economize's own fused runtime (`kv_evict_
 
 TEAL (`teal`) and the factored maps of `lowrank` run as economize's quantization method `economize`
 (`backends/vllm/linear/`), one method with a section per technique, since vLLM loads one quantization method per
-model. The served checkpoint is the dense model (or the densified weights of fake quantization and pruning) with a
+model. The served checkpoint is the dense model with a
 `quantization_config` `{"quant_method": "economize", "teal": {...}, "lowrank": {...}}`. The `teal` section lists
 TEAL's calibrated thresholds by HF module name, the `lowrank` section the rank of every factored map. The plugin's
 `linear` extension registers the method with vLLM, and vLLM then builds a linear map with economize's
@@ -303,7 +303,7 @@ two of its parts do not translate. It thresholds the input of a fused qkv or gat
 that shard's threshold, which needs a GEMM per shard slice of the weight, while Marlin, Machete and CUTLASS repack
 the fused weight at load time and expose one GEMM over all of it. Its speedup comes from the sparse GEMV, which
 skips the weight columns of zeroed inputs in a dense column-major copy and has no quantized counterpart. A method
-that thresholded the input and then ran the quantized GEMM would change the numbers and save nothing. Fake quantization (densified) and lowrank combine
+that thresholded the input and then ran the quantized GEMM would change the numbers and save nothing. Lowrank combines
 with TEAL, and calibrated fp8 KV scales (`kv_fp8` with `scale="tensor"`) are written into the `economize` config,
 which serves them like compressed-tensors does. MoE experts, which vLLM builds without a linear method, stay dense.
 
@@ -351,7 +351,7 @@ HF); every difference is a near tie:
 | medusa, perturbed heads | 7/8 | 382 / 1 |
 | draft_model (the target as its own drafter) | 7/8 | 99 / 295 |
 | early_exit, early_exit_lora, untrained (exit at 12) | 7/8 | 381 / 2, 382 / 1 |
-| quant fake int4, lowrank 0.2, wanda 0.3, depth prune 2 (vs HF) | 8/8, 7/8, 8/8, 8/8 | first-token log-probability within 0.005; lowrank counted densified, its factored maps pass the same test |
+| lowrank 0.2, depth prune 2 (vs HF) | 7/8, 8/8 | first-token log-probability within 0.005; lowrank served factored |
 
 Bfloat16 throughput, tokens per second of 256-token greedy continuations (median of 3), batch 1 and 16. The default
 attention backend is FlashAttention; vLLM switches to FlashInfer for an fp8 cache on sm89, whose speculative
@@ -378,7 +378,7 @@ to 0.38.
 
 `tests/integrations/test_sglang_serving.py` (CPU, no SGLang needed): the support table, import isolation, every
 refusal, the plan's server arguments and launch arguments, the early-exit export (aux ids, layer copies), the merging of LoRA
-updates into the drafter's layer copies, EAGLE-3, n-gram, standalone, fp8 KV, fake quantization next to a plugin drafter,
+updates into the drafter's layer copies, EAGLE-3, n-gram, standalone, fp8 KV, the refusal of dequantized weights,
 and the open-closed override.
 
 `tests/integrations/test_sglang_serving_gpu.py` (`pytest -m gpu`, SGLang 0.5.21 and a CUDA device) runs every recipe

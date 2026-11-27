@@ -33,6 +33,7 @@ from economize.techniques.quant import (
 )
 from economize.techniques.quant.awq import ScaleGroup, apply_clip, derive_scale_groups
 from economize.techniques.quant.methods import awq_scale_groups
+from references import MaskedPruneConfig
 
 requires_weights_contract = pytest.mark.skipif(
     not hasattr(Capability, "WEIGHTS"), reason="needs the economize v0.2 Technique contract (Capability.WEIGHTS)"
@@ -238,7 +239,7 @@ def test_awq_clip_search_scores_the_weight_that_apply_clip_writes(correlated_inp
 def test_rtn_model_writes_round_to_nearest_weights(tiny2, adapter_of) -> None:
     original = copy.deepcopy(tiny2)
     adapter = adapter_of(tiny2)
-    summary = quantize_model(adapter, QuantConfig(format="int4", group_size=32, backend="fake"))
+    summary = quantize_model(adapter, QuantConfig(format="int4", group_size=32, backend="reference"))
     assert summary["modules"] == 14 and summary["weights"] == 2 * 36864
     assert summary["bits_per_weight"] == pytest.approx(5.0)
     for index in (1, 2):
@@ -253,7 +254,7 @@ def test_selection_of_maps(tiny2, adapter_of) -> None:
     before = _weights(tiny2)
     adapter = adapter_of(tiny2)
     summary = quantize_model(adapter, QuantConfig(group_size=32, layers=(2,), targets=("mlp.*",), exclude=("*down*",),
-                                                  backend="fake"))
+                                                  backend="reference"))
     assert summary["modules"] == 2
     changed = {name for name, p in tiny2.named_parameters() if not torch.equal(p, before[name])}
     assert changed == {"model.layers.1.mlp.gate_proj.weight", "model.layers.1.mlp.up_proj.weight"}
@@ -265,15 +266,16 @@ def test_indivisible_maps_are_refused_before_any_weight_changes(tiny2, adapter_o
     in full precision while the summary reported int4, so the call refuses and names a group size that works."""
     before = _weights(tiny2)
     with pytest.raises(ConfigError, match=r"group_size=128 does not divide.*q_proj \(64 inputs\).*group_size=64"):
-        quantize_model(adapter_of(tiny2), QuantConfig(group_size=128, backend="fake"))
+        quantize_model(adapter_of(tiny2), QuantConfig(group_size=128, backend="reference"))
     assert all(torch.equal(p, before[name]) for name, p in tiny2.named_parameters())
-    summary = quantize_model(adapter_of(tiny2), QuantConfig(group_size=None, backend="fake"))  # per channel
+    summary = quantize_model(adapter_of(tiny2), QuantConfig(group_size=None, backend="reference"))  # per channel
     assert summary["modules"] == 14 and summary["coverage"] == 1.0
 
 
 def test_draft_quant_reports_the_maps_it_leaves_out(drafter, tiny2) -> None:
     """Drafter-only quantization may skip maps (it stays lossless), and its summary counts them."""
-    config = DraftQuantConfig(group_size=128, backend="fake")  # divides predictor.2's 128 inputs, not predictor.0's 64
+    # group 128 divides predictor.2's 128 inputs, not predictor.0's 64
+    config = DraftQuantConfig(group_size=128, backend="reference")
     modules, skipped = split_draft_modules(drafter, config, tiny2.parameters())
     assert set(modules) == {"predictor.2"} and set(skipped) == {"predictor.0"}
     summary = quantize_draft(modules, config, skipped).summary
@@ -292,7 +294,7 @@ def test_calibrated_methods_reduce_error_on_calibration_data(tiny_factory, adapt
     errors = {}
     for method in ("rtn", "gptq", "awq"):
         model = tiny_factory(num_layers=2)
-        config = QuantConfig(format=format, method=method, group_size=32, backend="fake")
+        config = QuantConfig(format=format, method=method, group_size=32, backend="reference")
         quantize_model(adapter_of(model), config, token_batches(calib))
         output = model(calib, output_hidden_states=True)
         errors[method] = [
@@ -307,18 +309,19 @@ def test_calibrated_methods_reduce_error_on_calibration_data(tiny_factory, adapt
 @pytest.mark.parametrize(
     "config",
     [
-        *(QuantConfig(format="int4", method=m, group_size=32, backend="fake") for m in ("rtn", "gptq", "awq", "hqq")),
+        *(QuantConfig(format="int4", method=m, group_size=32, backend="reference")
+          for m in ("rtn", "gptq", "awq", "hqq")),
         QuantConfig(format="int8", method="smoothquant", group_size=None, symmetric=True, activations="int8",
-                    backend="fake"),
+                    backend="reference"),
     ],
     ids=lambda config: config.method,
 )
 def test_quantization_keeps_the_pruning_mask(tiny2, adapter_of, calib, config: QuantConfig) -> None:
     """Every method keeps pruned weights at exactly zero (HQQ's float zero points needed ``keep_zeros``)."""
-    from economize.techniques.prune import PruneConfig, prune_model
+    from economize.techniques.prune import prune_model
 
     adapter = adapter_of(tiny2)
-    prune_model(adapter, PruneConfig(method="wanda", sparsity=0.5, semi_structured=False), token_batches(calib))
+    prune_model(adapter, MaskedPruneConfig(method="wanda", sparsity=0.5), token_batches(calib))
     zeros = {name: p == 0 for name, p in tiny2.named_parameters() if p.dim() == 2 and "layers" in name}
     quantize_model(adapter, config, token_batches(calib))
     for name, p in tiny2.named_parameters():
@@ -420,7 +423,7 @@ def test_awq_quantizes_gemma4(gemma4, adapter_of, nll) -> None:
         assert "input_layernorm" in result["scaled"]
     torch.testing.assert_close(float_copy(held_out).logits, reference, atol=1e-4, rtol=1e-4)
     dense = nll(gemma4, held_out)
-    quantize_model(adapter, QuantConfig(method="awq", format="int4", group_size=None, backend="fake"),
+    quantize_model(adapter, QuantConfig(method="awq", format="int4", group_size=None, backend="reference"),
                    token_batches(ids))
     logits = gemma4(held_out).logits
     assert torch.isfinite(logits).all() and not torch.equal(logits, reference)
@@ -439,7 +442,7 @@ def test_awq_quantizes_gemma4(gemma4, adapter_of, nll) -> None:
 )
 def test_quantized_model_end_to_end(tiny2, adapter_of, calib, held_out, nll, kwargs) -> None:
     dense_logits, dense_nll = tiny2(held_out).logits, nll(tiny2, held_out)
-    quantize_model(adapter_of(tiny2), QuantConfig(backend="fake", **kwargs), token_batches(calib))
+    quantize_model(adapter_of(tiny2), QuantConfig(backend="reference", **kwargs), token_batches(calib))
     logits, value = tiny2(held_out).logits, nll(tiny2, held_out)
     assert torch.isfinite(logits).all() and not torch.equal(logits, dense_logits)
     bound = 0.05 if kwargs.get("format") in ("int8", "fp8") else 1.0
@@ -448,7 +451,7 @@ def test_quantized_model_end_to_end(tiny2, adapter_of, calib, held_out, nll, kwa
 
 def test_calibrated_methods_need_data(tiny2, adapter_of) -> None:
     with pytest.raises(ConfigError, match="calibration"):
-        quantize_model(adapter_of(tiny2), QuantConfig(method="gptq", backend="fake"))
+        quantize_model(adapter_of(tiny2), QuantConfig(method="gptq", backend="reference"))
 
 
 @pytest.mark.parametrize(
@@ -475,7 +478,7 @@ def test_quant_config_validation(kwargs: dict, match: str) -> None:
 
 def test_quant_config_validate_checks_layers(tiny2, adapter_of) -> None:
     with pytest.raises(ConfigError):
-        QuantConfig(layers=(3,), backend="fake").validate(adapter_of(tiny2))
+        QuantConfig(layers=(3,), backend="reference").validate(adapter_of(tiny2))
 
 
 # ---- torchao backend -----------------------------------------------------------------------------------------------
@@ -523,7 +526,7 @@ def test_torchao_warns_when_it_dequantizes_on_every_eager_call(kwargs, device, s
 def test_torchao_matches_fake_quantization(tiny_factory, adapter_of, held_out, kwargs) -> None:
     pytest.importorskip("torchao")
     outputs = []
-    for backend in ("fake", "torchao"):
+    for backend in ("reference", "torchao"):
         model = tiny_factory(num_layers=2)
         quantize_model(adapter_of(model), QuantConfig(backend=backend, **kwargs))
         outputs.append(model(held_out).logits)
@@ -581,7 +584,7 @@ def drafter(tiny2) -> _StubDrafter:
 
 
 def test_draft_modules_skip_shared_and_lora_maps(tiny2, drafter) -> None:
-    config = DraftQuantConfig(group_size=32, backend="fake")
+    config = DraftQuantConfig(group_size=32, backend="reference")
     assert set(draft_modules(drafter, config, tiny2.parameters())) == {"predictor.0", "predictor.2"}
     assert "shared" in draft_modules(drafter, config)  # without the base parameters it is a candidate
     drafter.draft_modules = lambda: {"head": drafter.predictor[2]}  # a drafter may choose its modules itself
@@ -589,7 +592,7 @@ def test_draft_modules_skip_shared_and_lora_maps(tiny2, drafter) -> None:
 
 
 def test_quantize_draft_and_restore_exactly(tiny2, drafter) -> None:
-    config = DraftQuantConfig(format="int4", group_size=32, symmetric=False, backend="fake")
+    config = DraftQuantConfig(format="int4", group_size=32, symmetric=False, backend="reference")
     before = _weights(drafter)
     trainable = {name: p.requires_grad for name, p in drafter.named_parameters()}
     assert trainable["predictor.0.weight"] and not trainable["shared.weight"]  # the tiny base model is frozen
@@ -609,7 +612,7 @@ def test_quantize_draft_and_restore_exactly(tiny2, drafter) -> None:
 def test_quantized_copy_leaves_the_shared_module_untouched(tiny2) -> None:
     layer = tiny2.model.layers[1]
     before = {name: p.clone() for name, p in layer.named_parameters()}
-    clone, summary = quantized_copy(layer, DraftQuantConfig(group_size=32, backend="fake"))
+    clone, summary = quantized_copy(layer, DraftQuantConfig(group_size=32, backend="reference"))
     assert summary["modules"] == 7
     assert all(torch.equal(p, before[name]) for name, p in layer.named_parameters())
     assert not torch.equal(clone.mlp.up_proj.weight, layer.mlp.up_proj.weight)
@@ -617,7 +620,7 @@ def test_quantized_copy_leaves_the_shared_module_untouched(tiny2) -> None:
 
 def test_draft_quant_config_validation() -> None:
     with pytest.raises(ConfigError):
-        DraftQuantConfig(format="int5", backend="fake")
+        DraftQuantConfig(format="int5", backend="reference")
     with pytest.raises(ConfigError):
         DraftQuantConfig(backend="torchao", format="int3")
 
@@ -633,7 +636,7 @@ def test_quant_technique(tiny2, adapter_of, calib, attach_context) -> None:
 
     adapter = adapter_of(tiny2)
     assert PruneTechnique.order < LowRankTechnique.order < QuantTechnique.order == 30
-    gptq = QuantTechnique(QuantConfig(method="gptq", group_size=32, backend="fake"), adapter)
+    gptq = QuantTechnique(QuantConfig(method="gptq", group_size=32, backend="reference"), adapter)
     assert gptq.capabilities == Capability.WEIGHTS and not gptq.lossless
     with pytest.raises(ConfigError, match="calibration"):
         gptq.attach(tiny2, adapter, attach_context(None))
@@ -641,7 +644,7 @@ def test_quant_technique(tiny2, adapter_of, calib, attach_context) -> None:
     assert gptq.summary["modules"] == 14 and gptq.summary["method"] == "gptq"
     with pytest.raises(EconomizeError):
         gptq.detach()
-    rtn = QuantTechnique(QuantConfig(format="int8", symmetric=True, group_size=None, backend="fake"), adapter)
+    rtn = QuantTechnique(QuantConfig(format="int8", symmetric=True, group_size=None, backend="reference"), adapter)
     rtn.attach(tiny2, adapter, None)  # round to nearest needs no data
     per_layer = {64: 4096 * 2 + 2048 * 2 + 8192 * 2, 128: 8192}  # weights by input size (down_proj reads 128)
     expected = 8 + sum(16 / features * n for features, n in per_layer.items()) / 36864
@@ -653,7 +656,7 @@ def test_draft_quant_technique(tiny2, adapter_of, drafter, attach_context, held_
     from economize.techniques.quant import DraftQuantTechnique
 
     adapter = adapter_of(tiny2)
-    technique = DraftQuantTechnique(DraftQuantConfig(group_size=32, backend="fake"), adapter)
+    technique = DraftQuantTechnique(DraftQuantConfig(group_size=32, backend="reference"), adapter)
     assert technique.lossless and technique.order > 30 and technique.capabilities == Capability.NONE
     with pytest.raises(IncompatibleTechniquesError):
         technique.check_compatible([])
@@ -675,7 +678,7 @@ def test_draft_quant_sees_through_wrapping_drafters(tiny2) -> None:
     from economize.techniques.hybrid import HybridConfig
 
     def quantized(drafter: object) -> int:
-        model = economize.apply(tiny2, drafter, DraftQuantConfig(group_size=32, backend="fake"))
+        model = economize.apply(tiny2, drafter, DraftQuantConfig(group_size=32, backend="reference"))
         modules = model.techniques["draft_quant"].summary["modules"]
         model.detach()
         return modules

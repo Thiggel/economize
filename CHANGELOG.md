@@ -30,6 +30,17 @@
   sliding-window layers and head sizes that are not a power of two of at least 16. Self-drafters (early exit, layer
   skip, FREE) are served; a verification pass moves the frontiers once per pass, so their tokens can differ from
   plain KIVI decoding at near ties. Chunked prefill is now off with KIVI, and the page size is `lcm(16, group_size)`.
+- The compressed-tensors quantization backend is export-only (`to_compressed_tensors`, vLLM and SGLang
+  checkpoints). Its PyTorch forward is refused, since no PyTorch kernel reads its codes; only the calibration passes
+  of techniques stacked on it in `economize.apply` (FP8 KV scales, TEAL thresholds) run its dequantized weights.
+- `prune` (2:4) is incompatible with `quant` and `lowrank`, which cannot rewrite semi-structured sparse tensors.
+- ONNX, MLX, GGUF and TensorRT-LLM exports refuse 2:4 pruning and weights without packed codes, with the reason.
+- vLLM and SGLang serving refuse 2:4 pruning (vLLM 0.30 has no sparse checkpoint format and no 2:4 GEMM) and
+  `draft_quant` (its drafter would run at the dense cost). SGLang refuses `quant`.
+- vLLM serves `lowrank` only as factored layers and never multiplies the factors out. It refuses `lowrank` next to
+  a compressed-tensors base or a LoRA drafter, on MoE experts, and with quantized factors.
+- `economize.backend_support` reports vLLM's `nvfp4` / `mxfp4` as real: they keep packed FP4 weights and run on
+  the FP4 tensor-core GEMMs from Blackwell (sm100) on and on Marlin W4A16 before.
 
 ### Removed
 
@@ -38,6 +49,14 @@
 - `KIVIConfig(storage="simulated")` and the dense simulation in `kv_quant/kivi.py`: `"packed"` is the only storage.
   The numerical reference of the removed paths lives in `tests/kv_reference.py`, and the tests compare the real
   caches against it.
+- The `"fake"` quantization backend. It kept dequantized weights in the model dtype, which reproduced a format's
+  numerics without its memory or speed saving. `backend="auto"` picks a real kernel or raises an error naming what to
+  install. The test suite has its own dequantized reference (`tests/references.py`).
+- Masked dense pruning: `PruneConfig` and `DraftPruneConfig` accept only the 2:4 pattern stored as semi-structured
+  sparse tensors. Unstructured fractions, other N:M patterns, `semi_structured=False` and the `"dense"` kernel are
+  refused when the config is built. `kernel="auto"` times cuSPARSELt against CUTLASS and keeps the faster one.
+- `ExportBuilder.densify()`. No exporter or serving layer writes dequantized, masked or multiplied-out weights in
+  place of the compressed ones.
 
 ## 0.7.1 (2026-11-25)
 

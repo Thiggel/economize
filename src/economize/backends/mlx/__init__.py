@@ -9,7 +9,7 @@ Export only: the folder is written on any platform with ``safetensors``, and ``m
     print(" ".join(export.command))      # mlx_lm.generate --model out [--draft-model out/draft ...]
 
 The runtime follows the design of the serving backends: :data:`MLX` holds one adapter per technique (registry
-``economize.mlx_techniques``) with a support level (``native``, ``densified`` or ``unsupported`` with the reason),
+``economize.mlx_techniques``) with a support level (``native`` or ``unsupported`` with the reason),
 and :func:`economize.backend_support` reads it under the name ``"mlx"``. Importing this package does not import
 ``mlx``.
 """

@@ -45,7 +45,7 @@ def _config(**kwargs: Any) -> SimpleNamespace:
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        ({"backend": "fake"}, "served dense without activation quantization"),
+        ({"backend": "reference"}, "has no vLLM export"),
         ({"format": "int4"}, "no GPU kernel for format='int4' with activations='int8'"),
         ({"format": "int4", "activations": "int4"}, "no GPU kernel"),
         ({"group_size": 128}, "group_size=None"),

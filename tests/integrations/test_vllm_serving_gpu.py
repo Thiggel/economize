@@ -13,8 +13,9 @@ recipe runs in its own process (:mod:`vllm_serving_driver`).
   ``ECONOMIZE_VLLM_TEST_FROZEN_RUN`` (a frozen jump run) enables the combination with compressed-tensors weights,
   and ``ECONOMIZE_VLLM_TEST_RUN`` the same combination with a fully adapted jump path (copies served dense).
   The serving layer refuses LoRA jump paths on a compressed-tensors target.
-* Weight techniques served densified or natively in float32 (fake quantization, SVD-LLM, Wanda, depth pruning)
-  must give the tokens of the economize HF runtime, up to near ties of vLLM's log-probabilities (within 0.02).
+* Weight techniques served in float32 (SVD-LLM factored, depth pruning) must give the tokens of the economize HF
+  runtime, up to near ties of vLLM's log-probabilities (within 0.02). Dequantized or masked dense weights, 2:4
+  pruning and quantized drafters are refused by the serving layer (CPU tests in ``test_vllm_serving.py``).
 * Compressed formats (compressed-tensors int4, fp8 KV cache) run in bfloat16 against a reference of the same
   numbers, and must agree on most tokens and on the first token's log-probability.
 """
@@ -165,16 +166,15 @@ def test_suffix_decoding(workdir: Path, plain: dict[str, Any]) -> None:
 
 
 @pytest.mark.skipif(RUN is None, reason="set ECONOMIZE_VLLM_TEST_RUN to a trained jump run of the target")
-@pytest.mark.parametrize("recipe", ["jump", "jump_draft_int8"])
-def test_trained_jump(workdir: Path, plain: dict[str, Any], recipe: str) -> None:
-    result = _decode(workdir, recipe, "--run", str(RUN), "--k", "7")
+def test_trained_jump(workdir: Path, plain: dict[str, Any]) -> None:
+    result = _decode(workdir, "jump", "--run", str(RUN), "--k", "7")
     _lossless(result, plain)
     spec = result["spec"]
     assert spec["spec_decode_num_accepted_tokens"] > spec["spec_decode_num_drafts"], (
         "a trained drafter should be accepted for more than one token per draft")
 
 
-@pytest.mark.parametrize("recipe", ["quant_fake_int4", "lowrank", "wanda", "depth_prune"])
+@pytest.mark.parametrize("recipe", ["lowrank", "depth_prune"])
 def test_weights_match_hf(workdir: Path, recipe: str) -> None:
     result = _decode(workdir, recipe, "--hf")
     if recipe == "lowrank":

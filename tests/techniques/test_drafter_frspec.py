@@ -52,6 +52,7 @@ from helpers import (
     perturb,
     reference_greedy,
 )
+from references import MaskedPruneConfig
 
 K = 64
 JUMP = JumpConfig(target_layer=2, source_layer=4)
@@ -139,8 +140,7 @@ def test_inner_must_draft() -> None:
     from economize.techniques.prune import PruneConfig
 
     with pytest.raises(ConfigError, match="draft"):
-        economize.apply(make_tiny_model(), FRSpecConfig(drafter=PruneConfig(method="magnitude", sparsity=0.5,
-                                                                            semi_structured=False),
+        economize.apply(make_tiny_model(), FRSpecConfig(drafter=PruneConfig(method="magnitude"),
                                                      vocab_size=8, token_ids=tuple(range(8))))
 
 
@@ -334,10 +334,9 @@ def test_save_and_load_round_trip(tmp_path, calib: torch.Tensor) -> None:
 
 
 def test_frspec_on_a_pruned_model_equals_its_greedy(calib: torch.Tensor) -> None:
-    from economize.techniques.prune import PruneConfig
 
     base = make_tiny_model()
-    model = economize.apply(base, PruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
+    model = economize.apply(base, MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
                             FRSpecConfig(drafter=JUMP, vocab_size=K),
                          decoding=DecodeConfig(cycle_length=4), calibration=calib)
     perturb(model.techniques["frspec"].inner, std=0.05, seed=3)

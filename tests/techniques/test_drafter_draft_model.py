@@ -28,6 +28,7 @@ from economize.techniques.draft_model import (
 )
 from economize.techniques.draft_model.technique import check_vocabularies, load_local_tokenizer
 from helpers import PROMPT_LEN, VOCAB, make_tiny_model, reference_greedy
+from references import MaskedPruneConfig
 
 LAYERS = 6
 DRAFT_LAYERS = 5
@@ -307,10 +308,9 @@ def test_save_and_load_round_trip(draft_dir: str, tmp_path: Path) -> None:
 
 
 def test_two_model_decoding_on_a_pruned_model_equals_its_greedy(draft_dir: str, calib) -> None:
-    from economize.techniques.prune import PruneConfig
 
     base = make_tiny_model()
-    model = economize.apply(base, PruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
+    model = economize.apply(base, MaskedPruneConfig(method="wanda", sparsity="2:4", semi_structured=False),
                             DraftModelConfig(model=draft_dir),
                          decoding=DecodeConfig(cycle_length=4), calibration=calib)
     assert list(model.techniques) == ["prune", "draft_model"]

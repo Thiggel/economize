@@ -18,23 +18,24 @@ from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.kv_quant import KIVIConfig
 from economize.techniques.layer_skip import LayerSkipConfig
 from economize.techniques.lowrank import LowRankConfig
-from economize.techniques.prune import DepthPruneConfig, PruneConfig
+from economize.techniques.prune import DepthPruneConfig
 from economize.techniques.quant import QuantConfig
 from economize.techniques.sparsity import TealConfig
 from helpers import VOCAB, make_tiny_model, reference_greedy
+from references import MaskedPruneConfig
 
 NEW = [30, 21, 26]
 
 CASES: dict[str, list[Any]] = {
     "teal": [TealConfig(sparsity=0.5, greedy_step=0.1, greedy_batches=2, backend="dense")],
-    "int8": [QuantConfig(method="rtn", format="int8", group_size=32, backend="fake")],
-    "int4": [QuantConfig(method="rtn", format="int4", group_size=32, backend="fake")],
-    "wanda": [PruneConfig(sparsity=0.5, semi_structured=False)],
+    "int8": [QuantConfig(method="rtn", format="int8", group_size=32, backend="reference")],
+    "int4": [QuantConfig(method="rtn", format="int4", group_size=32, backend="reference")],
+    "wanda": [MaskedPruneConfig(sparsity=0.5)],
     "lowrank": [LowRankConfig()],
     "layer_skip": [DepthPruneConfig(layers=(2, 4), num_blocks=2)],
     "teal+int4": [
         TealConfig(sparsity=0.5, greedy_step=0.1, greedy_batches=2, backend="dense"),
-        QuantConfig(method="rtn", format="int4", group_size=32, backend="fake"),
+        QuantConfig(method="rtn", format="int4", group_size=32, backend="reference"),
     ],
 }
 
@@ -60,7 +61,7 @@ def _acceptance(results: list[Any]) -> float:
 # ---- configuration -------------------------------------------------------------------------------------------------
 def test_registered_and_json_round_trip() -> None:
     assert TECHNIQUES.get("draft_with") is DraftWithTechnique
-    config = DraftWith(TealConfig(sparsity=0.4, backend="dense"), QuantConfig(group_size=32, backend="fake"))
+    config = DraftWith(TealConfig(sparsity=0.4, backend="dense"), QuantConfig(group_size=32, backend="reference"))
     assert isinstance(config, DraftWithConfig) and [c.technique for c in config.techniques] == ["teal", "quant"]
     assert DraftWithConfig.from_dict(config.to_dict()) == config
     assert DraftWithConfig(techniques=list(config.to_dict()["techniques"])) == config
@@ -114,8 +115,8 @@ def test_rejection_at_near_zero_temperature_is_greedy(calib: torch.Tensor) -> No
 def test_draft_view_on_a_transformed_model_verifies_with_the_transformed_model(calib: torch.Tensor) -> None:
     """An outer weight transform changes the model (and its greedy output); the held one changes the drafter only."""
     base = make_tiny_model()
-    model = _apply(base, PruneConfig(sparsity=0.5, semi_structured=False),
-                   DraftWith(QuantConfig(method="rtn", format="int4", group_size=32, backend="fake")), calib=calib)
+    model = _apply(base, MaskedPruneConfig(sparsity=0.5),
+                   DraftWith(QuantConfig(method="rtn", format="int4", group_size=32, backend="reference")), calib=calib)
     assert list(model.techniques) == ["prune", "draft_with"]
     pruned = _state(base)
     prompts = _prompts()
@@ -202,8 +203,8 @@ def test_refuses_a_technique_on_both_paths(calib: torch.Tensor) -> None:
 
 def test_refuses_a_held_transform_that_precedes_an_outer_one(calib: torch.Tensor) -> None:
     with pytest.raises(EconomizeError):
-        _apply(make_tiny_model(), QuantConfig(group_size=32, backend="fake"),
-               DraftWith(PruneConfig(sparsity=0.5, semi_structured=False)), calib=calib)
+        _apply(make_tiny_model(), QuantConfig(group_size=32, backend="reference"),
+               DraftWith(MaskedPruneConfig(sparsity=0.5)), calib=calib)
 
 
 def test_detach_restores_the_held_techniques(calib: torch.Tensor) -> None:

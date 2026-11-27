@@ -15,6 +15,7 @@ import pytest
 import torch
 from safetensors import safe_open
 
+from economize.techniques.quant._reference import dequantized_forward
 from helpers import make_tiny_model, reference_greedy
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
@@ -170,7 +171,7 @@ def test_export_reloads_bit_exact_in_transformers(config: dict[str, Any], fmt: s
     reloaded = AutoModelForCausalLM.from_pretrained(tmp_path, dtype=torch.float32).eval()
     assert describe_quantization(reloaded)["method"] == "compressed-tensors"
     ids = torch.arange(1, 20)[None]
-    with torch.no_grad():
+    with torch.no_grad(), dequantized_forward():
         assert torch.equal(model(ids).logits, reloaded(ids).logits)
         assert not torch.equal(make_tiny_model()(ids).logits, reloaded(ids).logits)
 

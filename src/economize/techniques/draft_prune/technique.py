@@ -37,8 +37,8 @@ class DraftPruneTechnique(Technique):
     """N:M pruning of the drafter's own modules (see :class:`DraftPruneConfig`).
 
     Lossless, because the unpruned model verifies every drafted token. It needs exactly one drafter among the
-    attached techniques and must attach after it. The drafted tokens are the same with ``semi_structured`` on or
-    off; only the storage of the pruned weights (and so the speed of a draft step) differs.
+    attached techniques and must attach after it. The pruned 2:4 weights are stored semi-structured through the
+    configured kernel.
     """
 
     name: ClassVar[str] = DraftPruneConfig.technique
@@ -75,8 +75,8 @@ class DraftPruneTechnique(Technique):
 
     @classmethod
     def simulation_for(cls, config: TechniqueConfig | None = None) -> Simulation | None:
-        """``semi_structured=False`` keeps masked dense drafter weights (the simulated reference); stored 2:4 runs
-        the :data:`~economize.techniques.prune.SEMI_STRUCTURED_KERNELS` entry the configuration names."""
+        """Stored 2:4 runs the :data:`~economize.techniques.prune.SEMI_STRUCTURED_KERNELS` entry the configuration
+        names (no registered kernel simulates). Only the test suite's masked-dense reference keeps dense weights."""
         config = config if isinstance(config, DraftPruneConfig) else DraftPruneConfig()
         if not config.semi_structured:
             return _MASKED_DENSE

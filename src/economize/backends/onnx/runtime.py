@@ -5,10 +5,8 @@ techniques:
 
 * weights: ``int2`` / ``int4`` / ``int8`` codes in contiguous groups of a power of two (at least 16) are stored as
   ONNX Runtime's ``com.microsoft.MatMulNBits`` (exact: float scales, integer zero points); other layouts are
-  refused and the explicit ``fake`` reference is written dequantized; low-rank maps keep their two factors (two
-  ``MatMul`` nodes, :class:`OnnxLowRank`); a depth-pruned model is a plain model; pruning and LittleBit are refused
-  (no sparse or binary-factor kernel), except the explicit masked-dense pruning reference
-  ``prune(semi_structured=False)``, written dense;
+  refused; low-rank maps keep their two factors (two ``MatMul`` nodes, :class:`OnnxLowRank`); a depth-pruned model
+  is a plain model; pruning and LittleBit are refused (no sparse or binary-factor kernel);
 * everything else is refused with the reason: ONNX Runtime runs one graph per call (no speculative decoding loop,
   no drafter, no dynamic depth) and its cache is the graph's own float tensors.
 
@@ -61,9 +59,9 @@ class OnnxQuant(QuantExport):
     """``quant``: ``int2`` / ``int4`` / ``int8`` codes are stored as ``com.microsoft.MatMulNBits``.
 
     The codes, the float32 scales and the integer zero points are stored as they are, so ONNX Runtime computes
-    economize's dequantized map. A weight with ``act_order`` groups or an input width its group size does not divide
-    is written dequantized (the export then reports ``DENSIFIED``). Other bit widths, group sizes that are not a
-    power of two of at least 16 and real-valued zero points are refused; ``backend="fake"`` is written dequantized.
+    economize's dequantized map. Other bit widths, group sizes that are not a power of two of at least 16 and
+    real-valued zero points are refused; a weight with ``act_order`` groups or an input width its group size does not
+    divide makes the export raise before anything is written.
     """
 
     reason = ("int2 / int4 / int8 codes of the auto, compressed-tensors, marlin, machete and torchao backends are "

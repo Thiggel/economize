@@ -142,7 +142,7 @@ def test_model_matches_fake_quantization(tiny_factory, adapter_of, held_out, cal
         return model
 
     tokens = held_out.cuda()
-    fake = quantized("fake")
+    fake = quantized("reference")
     fake_bf16 = fake(tokens).logits
     reference = fake.float()(tokens).logits
     model = quantized("cutlass")

@@ -85,7 +85,7 @@ def test_quant_level_follows_its_configuration() -> None:
     adapter = GGUF.adapter_for("quant")
     assert adapter.level(_quant()) is Support.NATIVE
     assert adapter.level(_quant("int8")) is Support.NATIVE
-    assert adapter.level(_quant(backend="fake")) is Support.DENSIFIED
+    assert adapter.level(_quant(backend="reference")) is Support.UNSUPPORTED  # no codes to store
     w8a8 = QuantConfig(format="fp8", backend="torchao", fp8_activations=True, group_size=None)
     assert adapter.level(w8a8) is Support.UNSUPPORTED
 
@@ -182,26 +182,22 @@ def test_quant_codes_are_packed_bit_for_bit(tmp_path: Path, gguf_reader: type, f
     assert len([name for name, t in tensors.items() if t.tensor_type.name == qtype]) == len(recorded)
 
 
-def test_fake_quant_is_written_dense_with_a_warning(tmp_path: Path, gguf_reader: type) -> None:
-    model = economize.apply(make_tiny_model(), _quant(backend="fake"))
-    with pytest.warns(SimulatedPathWarning, match="quant"):
-        export = to_gguf(model, tmp_path, outtype="f32")
-    assert export.supports == {"quant": "densified"} and export.simulated
-    tensors = _tensors(export.path, gguf_reader)
-    assert tensors["blk.0.attn_q.weight"].tensor_type.name == "F32"
+def test_dequantized_weights_are_refused(tmp_path: Path) -> None:
+    """Weights without codes are never written as dense floats in place of a quantized format."""
+    model = economize.apply(make_tiny_model(), _quant(backend="reference"))
+    with pytest.raises(UnsupportedBackendError, match="hold no codes"):
+        to_gguf(model, tmp_path, outtype="f32")
 
 
 def test_groups_that_are_not_blocks_of_32_are_refused(tmp_path: Path) -> None:
-    """Real codes GGUF cannot hold are refused; only the fake reference is written as dense floats."""
+    """Real codes GGUF cannot hold are refused, and dequantized weights of the same layout are refused too."""
     model = economize.apply(make_tiny_model(), QuantConfig(format="int4", group_size=16,
                                                            backend="compressed-tensors"))
     with pytest.raises(UnsupportedBackendError, match="group_size=16 is not a multiple of GGUF's 32-value blocks"):
         to_gguf(model, tmp_path / "real", outtype="f32")
-    pytest.importorskip("gguf")  # writing the reference needs gguf
-    reference = economize.apply(make_tiny_model(), QuantConfig(format="int4", group_size=16, backend="fake"))
-    with pytest.warns(SimulatedPathWarning):
-        export = to_gguf(reference, tmp_path / "fake", outtype="f32")
-    assert export.supports == {"quant": "densified"}
+    reference = economize.apply(make_tiny_model(), QuantConfig(format="int4", group_size=16, backend="reference"))
+    with pytest.raises(UnsupportedBackendError):
+        to_gguf(reference, tmp_path / "reference", outtype="f32")
 
 
 # ---- llama.cpp round trips -----------------------------------------------------------------------------------------

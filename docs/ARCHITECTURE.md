@@ -360,10 +360,10 @@ and one kernel rule. The kernel a configuration selects (`TechniqueInfo.kernel`,
 registry) may declare how it leaves the base weights (`storage`, a `WeightStorage`: `DENSE`, `QUANTIZED`,
 `SEMI_STRUCTURED`) or which storages it reads itself (`weight_access`, a `WeightAccess` with the reader, the readable
 storages and the alternative named in the refusal). A reader next to a WEIGHTS technique whose storage it cannot
-read is refused: the quant kernels store `QUANTIZED` (the `fake` and compressed-tensors references `DENSE`), the 2:4
+read is refused: the quant kernels store `QUANTIZED` (the dequantized reference backend of the test suite `DENSE`), the 2:4
 storage kernels `SEMI_STRUCTURED`, and the Triton GEMVs of TEAL, CATS and Deja Vu read `DENSE` only. A new kernel
 takes part by declaring these attributes; `weight_storage_for` and `weight_access_for` are the hooks for a technique
-whose storage depends on more than its kernel (`prune` with `semi_structured=False` stays dense).
+whose storage depends on more than its kernel.
 
 The recipe (`core/recipe.py`, `attach_techniques`) builds every technique, loads saved state into it (before
 anything attaches, so a loaded TEAL skips calibration), checks compatibility (at most one DRAFTER, no technique

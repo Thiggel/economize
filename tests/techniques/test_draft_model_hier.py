@@ -38,7 +38,7 @@ INNERS: dict[str, tuple[TechniqueConfig, ...]] = {
     "jump": (JumpConfig(target_layer=1, source_layer=2, exit_layer=4),),
     "eagle3": (Eagle3Config(),),
     "early_exit": (EarlyExitConfig(exit_layer=3, adaptation="full"),),
-    "int4": (QuantConfig(group_size=None, backend="fake"),),
+    "int4": (QuantConfig(group_size=None, backend="reference"),),
 }
 DRAFTING = ("jump", "eagle3", "early_exit")
 
@@ -87,8 +87,8 @@ def test_registration_and_config_round_trip() -> None:
 def test_inner_configs_parse_from_a_string() -> None:
     """The bench string form ``name:k=v;k=v|name2:...`` (a ``tech:`` line cannot nest configs otherwise)."""
     assert parse_inner("jump:target_layer=1;source_layer=2;exit_layer=4") == INNERS["jump"]
-    assert parse_inner("quant:group_size=null;backend=\"fake\"") == INNERS["int4"]
-    assert parse_inner("eagle3|quant:backend=\"fake\";group_size=null") == (*INNERS["eagle3"], *INNERS["int4"])
+    assert parse_inner("quant:group_size=null;backend=\"reference\"") == INNERS["int4"]
+    assert parse_inner("eagle3|quant:backend=\"reference\";group_size=null") == (*INNERS["eagle3"], *INNERS["int4"])
     config = HierDraftModelConfig(model="org/draft", inner="early_exit:exit_layer=3;adaptation=\"full\"")
     assert config.inner == INNERS["early_exit"] and not config.checkpoint
 

@@ -21,8 +21,7 @@ candidate       rank  runs
 
 When no candidate fits, the error lists each candidate's reason and the packages to install. The codes do not
 depend on the kernel (a backend only stores what the method chose), so every candidate yields the outputs of the
-``"fake"`` reference up to the kernel's rounding. ``"fake"`` (dequantized weights, any device and format) stays
-available as the explicit simulated reference. A new kernel joins the choice with one registration::
+test suite's dequantized reference up to the kernel's rounding. A new kernel joins the choice with one registration::
 
     AUTO_QUANT_CANDIDATES.register("my-kernel", AutoCandidate(rank=35, install="pip install my-kernel"))
 """
@@ -130,19 +129,16 @@ def _layout(config: QuantSpec) -> str:
     return f"format {config.format!r} with group_size={config.group_size}, symmetric={config.symmetric}"
 
 
-_FAKE_HINT = "or choose backend='fake' for the simulated reference (dequantized weights, no memory or speed saving)"
-
-
 def _no_kernel(what: str, refused: Mapping[str, str], fitting: Sequence[str] = ()) -> ConfigError:
     """The error when no candidate runs ``what``; ``fitting`` names the candidates that store the layout, whose
     packages the message asks to install."""
     reasons = "; ".join(f"{name}: {reason}" for name, reason in refused.items())
     if not fitting:
         return ConfigError(f"backend='auto' found no real kernel that stores {what} ({reasons}). Change the "
-                           f"format or group size, {_FAKE_HINT}")
+                           "format or group size")
     installs = " or ".join(sorted({AUTO_QUANT_CANDIDATES.get(name).install for name in fitting}))
     return ConfigError(f"backend='auto' found no real kernel that runs {what} ({reasons}). Install a kernel "
-                       f"package ({installs}), move the model to a supported GPU and dtype, {_FAKE_HINT}")
+                       f"package ({installs}) or move the model to a supported GPU and dtype")
 
 
 @QUANT_BACKENDS.register("auto")
@@ -150,7 +146,7 @@ class AutoQuantBackend(QuantBackend):
     """The fastest installed real kernel for the configuration and modules (see :mod:`.auto`)."""
 
     options = frozenset(_OPTIONS)
-    #: No candidate stores non-contiguous groups (GPTQ's plain ``act_order`` runs on ``"fake"`` only).
+    #: No candidate stores non-contiguous groups (GPTQ's plain ``act_order``).
     supports_g_idx: ClassVar[bool] = False
 
     def __init__(self) -> None:
@@ -198,3 +194,9 @@ class AutoQuantBackend(QuantBackend):
         if self._chosen is None:
             raise RuntimeError("AutoQuantBackend.apply before check: check() chooses the kernel")
         self._chosen[1].apply(module, qweight, config)
+
+    def release(self, module: nn.Linear) -> None:
+        if self._chosen is not None:
+            self._chosen[1].release(module)
+        else:
+            super().release(module)

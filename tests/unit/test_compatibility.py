@@ -22,6 +22,7 @@ from economize import (
 from economize.backends.sglang.serving.base import SGLANG_TECHNIQUES
 from economize.backends.sglang.serving.weights import DelegatedSglang
 from economize.core.metadata import saving_names
+from economize.errors import ConfigError
 from economize.techniques.jump import JumpConfig
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.kv_quant import KIVIConfig
@@ -30,6 +31,7 @@ from economize.techniques.prune import PruneConfig
 from economize.techniques.quant import DraftQuantConfig, QuantConfig
 from economize.techniques.sparsity import TealConfig
 from helpers import make_tiny_model
+from references import MaskedPruneConfig
 
 JUMP = JumpConfig(target_layer=2, source_layer=4)
 
@@ -69,7 +71,7 @@ def test_one_technique_per_exclusive_family(a: str, b: str, reason: str) -> None
     ("a", "b"),
     [
         (TealConfig(backend="dense"), "quant"),
-        (PruneConfig(semi_structured=False), "quant"),
+        (MaskedPruneConfig(semi_structured=False), "quant"),
         ("jump", "kivi"),
         ("eagle3", "teal"),
     ],
@@ -86,14 +88,16 @@ def test_queries_accept_names_classes_configs_and_techniques() -> None:
 
 
 def test_a_configuration_is_checked_as_configured() -> None:
-    """2:4 storage as sparse tensors leaves nothing a later weight transform can rewrite; masked pruning does.
+    """2:4 storage as sparse tensors leaves nothing a later weight transform can rewrite; the masked-dense test
+    reference does.
 
-    The default ``PruneConfig()`` stores 2:4 sparse tensors, so it is refused next to quantization by name too."""
-    assert economize.compatible(PruneConfig(semi_structured=False), QuantConfig())
-    assert economize.compatible(PruneConfig(sparsity=0.5), QuantConfig())  # unstructured: masked weights
+    Every user ``PruneConfig`` stores 2:4 sparse tensors, so it is refused next to quantization by name too."""
+    assert economize.compatible(MaskedPruneConfig(semi_structured=False), QuantConfig())
+    assert economize.compatible(MaskedPruneConfig(sparsity=0.5), QuantConfig())  # unstructured: masked weights
     assert not economize.compatible(PruneConfig(), QuantConfig()) and not economize.compatible("prune", "quant")
     sparse = PruneConfig(sparsity="2:4", semi_structured=True)
-    assert "semi_structured=False" in str(economize.incompatibility(sparse, QuantConfig()))
+    reason = str(economize.incompatibility(sparse, QuantConfig()))
+    assert "cannot transform" in reason and "semi_structured=False" not in reason
     assert economize.incompatibility(QuantConfig(), sparse) == economize.incompatibility(sparse, QuantConfig())
 
 
@@ -114,11 +118,10 @@ PACKED_WEIGHTS = [
     PruneConfig(semi_structured_kernel="cutlass"),
 ]
 DENSE_WEIGHTS = [
-    QuantConfig(backend="fake"),
+    QuantConfig(backend="reference"),
     QuantConfig(format="int8", backend="compressed-tensors"),
-    PruneConfig(semi_structured=False),
-    PruneConfig(semi_structured_kernel="dense"),
-    PruneConfig(sparsity=0.5),
+    MaskedPruneConfig(semi_structured=False),
+    MaskedPruneConfig(sparsity=0.5),
 ]
 
 
@@ -135,7 +138,7 @@ def test_sparse_activation_kernels_refuse_packed_weights(sparse: TechniqueConfig
 
 @pytest.mark.parametrize("sparse", SPARSE_ACTIVATION_KERNELS, ids=lambda c: f"{c.technique}-{c.backend}")
 @pytest.mark.parametrize(
-    "weights", DENSE_WEIGHTS, ids=["fake", "compressed-tensors", "masked", "dense", "unstructured"]
+    "weights", DENSE_WEIGHTS, ids=["reference", "compressed-tensors", "masked", "unstructured"]
 )
 def test_sparse_activation_kernels_read_dense_weights(sparse: TechniqueConfig, weights: TechniqueConfig) -> None:
     assert economize.compatible(sparse, weights)
@@ -157,9 +160,9 @@ def test_draft_only_quantization_leaves_the_base_weights_dense() -> None:
 def test_weight_storage_is_declared_by_the_kernels() -> None:
     quant, prune, teal = (TECHNIQUES.get(name) for name in ("quant", "prune", "teal"))
     assert quant.weight_storage_for(QuantConfig()) is WeightStorage.QUANTIZED
-    assert quant.weight_storage_for(QuantConfig(backend="fake")) is WeightStorage.DENSE
+    assert quant.weight_storage_for(QuantConfig(backend="reference")) is WeightStorage.DENSE
     assert prune.weight_storage_for(PruneConfig()) is WeightStorage.SEMI_STRUCTURED
-    assert prune.weight_storage_for(PruneConfig(semi_structured=False)) is WeightStorage.DENSE
+    assert prune.weight_storage_for(MaskedPruneConfig(semi_structured=False)) is WeightStorage.DENSE
     assert teal.weight_access_for(TealConfig(backend="dense")) is None
     access = teal.weight_access_for(TealConfig())
     assert access is not None and access.storages == frozenset({WeightStorage.DENSE})
@@ -193,10 +196,12 @@ def test_backends_are_reported() -> None:
     assert {"transformers", "vllm", "sglang"} <= set(economize.backend_support("jump"))
 
 
-SIMULATED_REFERENCES = [TealConfig(backend="dense"), PruneConfig(semi_structured=False), QuantConfig(backend="fake")]
+SIMULATED_REFERENCES = [
+    TealConfig(backend="dense"), MaskedPruneConfig(semi_structured=False), QuantConfig(backend="reference"),
+]
 
 
-@pytest.mark.parametrize("name", SIMULATED_REFERENCES, ids=["teal-dense", "prune-masked", "quant-fake"])
+@pytest.mark.parametrize("name", SIMULATED_REFERENCES, ids=["teal-dense", "prune-masked", "quant-reference"])
 def test_simulated_hugging_face_paths_are_reported(name: object) -> None:
     support = economize.backend_support(name)["transformers"]  # type: ignore[arg-type]
     assert support.status is SupportStatus.SIMULATED
@@ -216,10 +221,11 @@ def test_the_kernel_decides_whether_a_path_is_simulated() -> None:
     assert auto.status is SupportStatus.REAL or "found no real kernel" in auto.detail
     if importlib.util.find_spec("torchao") is not None:
         assert _status(QuantConfig(backend="torchao"), "transformers") is SupportStatus.REAL
-    assert _status(QuantConfig(backend="fake"), "transformers") is SupportStatus.SIMULATED  # the reference
+    assert _status(QuantConfig(backend="reference"), "transformers") is SupportStatus.SIMULATED  # the reference
     assert _status(PruneConfig(), "transformers") is SupportStatus.REAL  # 2:4 sparse tensors
-    assert _status(PruneConfig(semi_structured=False), "transformers") is SupportStatus.SIMULATED  # masked dense
-    assert _status(PruneConfig(sparsity=0.5), "transformers") is SupportStatus.UNSUPPORTED  # no unstructured kernel
+    assert _status(MaskedPruneConfig(semi_structured=False), "transformers") is SupportStatus.SIMULATED  # masked dense
+    with pytest.raises(ConfigError, match="only 2:4 pruning has a sparse kernel"):
+        PruneConfig(sparsity=0.5)  # no unstructured kernel: refused when the config is built
     assert _status("kv_evict", "transformers") is SupportStatus.REAL  # streaming in compact storage
     assert _status(KVEvictConfig(method="h2o", heavy=4), "transformers") is SupportStatus.REAL  # compact pools
     assert _status("kv_evict_fused", "transformers") is SupportStatus.REAL  # compact pools
@@ -238,11 +244,13 @@ def test_the_kv_caches_have_no_simulated_storage(config: type, storage: str) -> 
 def test_serving_backends_report_dense_and_missing_paths() -> None:
     assert _status("kivi", "vllm") is SupportStatus.REAL  # packed pages, full-precision residual in a ring
     assert _status("prune", "vllm") is SupportStatus.UNSUPPORTED  # no 2:4 GEMM in the engine
-    assert _status(PruneConfig(semi_structured=False), "vllm") is SupportStatus.SIMULATED  # served dense
+    # the masked-dense test reference is never served dense
+    assert _status(MaskedPruneConfig(semi_structured=False), "vllm") is SupportStatus.UNSUPPORTED
     assert _status("jump", "vllm") is SupportStatus.REAL
     assert _status("calm", "vllm") is SupportStatus.UNSUPPORTED
     assert _status("quant", "sglang") is SupportStatus.REAL
-    assert _status(QuantConfig(backend="fake"), "sglang") is SupportStatus.SIMULATED  # the dequantized base
+    # the dequantized test reference is never served dense
+    assert _status(QuantConfig(backend="reference"), "sglang") is SupportStatus.UNSUPPORTED
     assert _status("prune", "sglang") is SupportStatus.UNSUPPORTED
 
 
@@ -256,7 +264,7 @@ def test_sglang_reports_the_simulation_of_the_vllm_checkpoint_it_loads() -> None
 
 def test_attaching_a_simulated_path_warns() -> None:
     with pytest.warns(SimulatedPathWarning, match="quant runs on a simulated path") as caught:
-        model = economize.apply(make_tiny_model(), QuantConfig(group_size=32, backend="fake"))
+        model = economize.apply(make_tiny_model(), QuantConfig(group_size=32, backend="reference"))
     assert set(model.simulations()) == {"quant"}
     # the warning names only the savings the path loses (a KV-eviction path still decodes at the technique's speed)
     message = str(caught[0].message)

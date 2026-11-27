@@ -16,11 +16,13 @@ from economize.techniques.prune import (
 )
 from economize.techniques.prune.masks import nm_mask
 from economize.techniques.prune.semi_structured import semi_structured_available
+from references import MaskedPruneConfig
 
 
 def test_builtin_kernels_registered() -> None:
     names = set(SEMI_STRUCTURED_KERNELS.names())
-    assert {"default", "cusparselt", "cutlass", "dense", "auto"} <= names
+    assert {"default", "cusparselt", "cutlass", "auto"} <= names
+    assert "dense" not in names  # a dense stand-in would keep the full weight memory: no such kernel exists
     assert all(isinstance(SEMI_STRUCTURED_KERNELS.get(n), SemiStructuredKernel) for n in names)
     assert set(semi_kernels.AUTO_CANDIDATES) <= names
 
@@ -30,6 +32,9 @@ def test_builtin_kernels_registered() -> None:
     [
         {"sparsity": "2:4", "semi_structured": True, "semi_structured_kernel": "nope"},
         {"sparsity": "2:4", "semi_structured": False, "semi_structured_kernel": "auto"},
+        {"sparsity": "2:4", "semi_structured": True, "semi_structured_kernel": "dense"},
+        {"sparsity": "2:4", "semi_structured": False},
+        {"sparsity": 0.5},
     ],
 )
 def test_kernel_config_validation(kwargs) -> None:
@@ -62,7 +67,7 @@ needs_sm80 = pytest.mark.skipif(not semi_structured_available(), reason="2:4 ker
 
 @pytest.mark.gpu
 @needs_sm80
-@pytest.mark.parametrize("name", ["default", "cusparselt", "cutlass", "dense", "auto"])
+@pytest.mark.parametrize("name", ["default", "cusparselt", "cutlass", "auto"])
 @pytest.mark.parametrize("m", [1, 8, 33])
 def test_kernel_matches_dense(name: str, m: int) -> None:
     kernel = SEMI_STRUCTURED_KERNELS.get(name)
@@ -91,21 +96,23 @@ def test_auto_choice_is_cached_and_valid() -> None:
 
 @pytest.mark.gpu
 @needs_sm80
-def test_auto_falls_back_to_dense_without_sparse_candidates() -> None:
+def test_auto_refuses_a_weight_no_sparse_kernel_stores() -> None:
     semi_kernels.clear_auto_cache()
     w = _weight_24(256, 512)
-    assert semi_kernels.auto_choice(w, candidates=("dense",)) == "dense"
+    with pytest.raises(ConfigError, match="no semi-structured kernel"):
+        semi_kernels.auto_choice(w, candidates=())
     semi_kernels.clear_auto_cache()
 
 
 @pytest.mark.gpu
 @needs_sm80
-@pytest.mark.parametrize("name", ["auto", "dense", "cutlass"])
+@pytest.mark.parametrize("name", ["auto", "cutlass"])
 def test_prune_model_with_kernel_matches_masked_dense(tiny2, adapter_of, name: str) -> None:
     model = tiny2.to("cuda", torch.float16)
     adapter = adapter_of(model)
     ids = torch.randint(0, 128, (1, 64), device="cuda")
-    prune_model(adapter, PruneConfig(method="magnitude", sparsity="2:4", targets=("mlp.*",), semi_structured=False))
+    masked = MaskedPruneConfig(method="magnitude", sparsity="2:4", targets=("mlp.*",), semi_structured=False)
+    prune_model(adapter, masked)
     dense = model(ids).logits
     prune_model(
         adapter,

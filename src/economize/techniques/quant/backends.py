@@ -2,8 +2,6 @@
 
 * ``"auto"`` (the default, :mod:`.auto`): the fastest installed real kernel below that stores the layout and runs on
   the modules' device and dtype; an error lists the packages to install when none does.
-* ``"fake"``: the dequantized weights stay in the model dtype (simulated quantization, an explicit opt-in). Exact
-  reference for the quality of a format and method on any device; no memory or speed gain.
 * ``"torchao"``: the codes are wrapped in torchao tensor subclasses that ``F.linear`` dispatches to quantized
   kernels. The tensors are built from the codes the method chose, so GPTQ and AWQ codes run unchanged. One builder
   per format is registered in :data:`TORCHAO_TENSORS`, and what its kernel accepts (group sizes, zero points,
@@ -48,7 +46,7 @@ from typing import TYPE_CHECKING, ClassVar, TypeVar
 import torch
 from torch import Tensor, nn
 
-from ...core.metadata import Saving, Simulation, WeightStorage
+from ...core.metadata import WeightStorage
 from ...errors import ConfigError
 from ...registry import Registry
 from . import activations
@@ -66,7 +64,6 @@ __all__ = [
     "TORCHAO_CONSTRAINTS",
     "TORCHAO_EAGER_DEQUANT",
     "TORCHAO_TENSORS",
-    "FakeQuantBackend",
     "QuantBackend",
     "TorchaoBackend",
     "TorchaoTensorBuilder",
@@ -93,6 +90,9 @@ class QuantBackend(ABC):
     #: How the stored weights look to a kernel that reads them itself (packed low-bit tensors by default; a backend
     #: that keeps the dequantized weights declares :attr:`WeightStorage.DENSE`).
     storage: ClassVar[WeightStorage] = WeightStorage.QUANTIZED
+    #: Whether the codes can be recovered from a stored module (recorded next to it or read back from its packed
+    #: weight), so that an export writes them in a runtime's quantized format.
+    holds_codes: ClassVar[bool] = True
 
     def check_config(self, config: QuantSpec) -> None:
         """Raise :class:`ConfigError` for formats or group sizes the backend cannot store."""
@@ -145,29 +145,17 @@ class QuantBackend(ABC):
         """
         return config.backend
 
+    def release(self, module: nn.Linear) -> None:
+        """Remove what :meth:`apply` added to ``module`` besides its weight (hooks, recorded codes), when a
+        quantization call is rolled back. Default: the activation-quantization mark or hook."""
+        activations.uninstall(module)
+
     @abstractmethod
     def apply(self, module: nn.Linear, qweight: QuantizedWeight, config: QuantSpec) -> None:
         """Replace ``module.weight`` by its stored form. The module already holds the dequantized weight."""
 
 
 QUANT_BACKENDS: Registry[type[QuantBackend]] = Registry("quantization backend", "economize.quant_backends")
-
-
-@QUANT_BACKENDS.register("fake")
-class FakeQuantBackend(QuantBackend):
-    """Keep the dequantized weights (simulated quantization)."""
-
-    options = frozenset({"activations"})
-    supports_g_idx = True
-    simulation = Simulation(Saving.WEIGHT_MEMORY | Saving.LATENCY, "keeps the dequantized weights")
-    storage = WeightStorage.DENSE
-
-    def stores_float_zeros(self, config: QuantSpec) -> bool:
-        return True
-
-    def apply(self, module: nn.Linear, qweight: QuantizedWeight, config: QuantSpec) -> None:
-        if config.activations is not None:
-            activations.install(module, config.activations)
 
 
 #: Group sizes of torchao's tinygemm int4 kernel.

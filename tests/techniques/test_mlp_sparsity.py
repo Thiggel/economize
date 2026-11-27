@@ -37,6 +37,7 @@ from economize.techniques.mlp_sparsity import (
     topk_mask,
 )
 from helpers import VOCAB, make_tiny_model
+from references import MaskedPruneConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 FAST_DEJAVU = dict(rank=16, fit_steps=60, fit_batch=128, fit_lr=1e-2)
@@ -237,10 +238,9 @@ def test_cats_and_dejavu_conflict_with_teal() -> None:
 
 
 def test_cats_composes_with_weight_quantization(calib, held_out) -> None:
-    from economize.techniques.prune import PruneConfig
 
     base = make_tiny_model(num_layers=2)
-    model = economize.apply(base, PruneConfig(sparsity=0.3, semi_structured=False),
+    model = economize.apply(base, MaskedPruneConfig(sparsity=0.3),
                             CatsConfig(sparsity=0.5, prefill="all", backend="dense"),
                             calibration=[calib])
     logits = model(held_out).logits

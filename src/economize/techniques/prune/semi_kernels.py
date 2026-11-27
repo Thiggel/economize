@@ -1,12 +1,12 @@
 """Registry of storage kernels for 2:4-pruned weights, and the timing policy that picks one per weight shape.
 
-Every entry turns a dense weight that satisfies the 2:4 pattern into the tensor ``nn.Linear`` should hold: a
-``torch.sparse`` semi-structured tensor (cuSPARSELt or CUTLASS sparse tensor cores) or the masked dense weight
-itself (cuBLAS). The sparse kernels are not uniformly faster. On an A100 at 1-8 decode tokens and Gemma-4-31B shapes
+Every entry turns a dense weight that satisfies the 2:4 pattern into the ``torch.sparse`` semi-structured tensor
+``nn.Linear`` should hold (cuSPARSELt or CUTLASS sparse tensor cores), which keeps half the values plus metadata. The
+sparse kernels are not uniformly faster than the dense GEMM. On an A100 at 1-8 decode tokens and Gemma-4-31B shapes
 the cuSPARSELt GEMM runs the wide MLP up/gate maps (21504 x 5376) about 1.4-1.6x faster than dense, and the attention
-maps and the down map 0.4-0.8x as fast. ``"auto"`` therefore times
-every available kernel on the shape of each weight at decode token counts and keeps the fastest, so a pruned model
-is never slower than its masked dense form::
+maps and the down map 0.4-0.8x as fast. ``"auto"`` times both sparse kernels on the shape of each weight at decode
+token counts and keeps the faster one; every weight stays sparse (a masked dense weight is never kept, since it would
+hold the zeros at full memory and cost)::
 
     PruneConfig(sparsity="2:4", semi_structured=True, semi_structured_kernel="auto")
 
@@ -27,7 +27,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from ...core.metadata import Saving, Simulation, WeightStorage
+from ...core.metadata import Simulation, WeightStorage
+from ...errors import ConfigError
 from ...registry import Registry
 
 __all__ = [
@@ -51,10 +52,9 @@ class SemiStructuredKernel:
             stores; it may raise when the shape is unsupported.
         available: Whether the kernel can run on a CUDA device.
         description: One line for listings.
-        simulation: Set when the kernel keeps the dense weight (no memory or compute saving; see
-            :class:`~economize.Simulation`).
-        storage: How the stored weight looks to a kernel that reads it itself (:attr:`WeightStorage.DENSE` for a
-            kernel that keeps the masked dense weight).
+        simulation: Set when the kernel does not realize a saving it claims (see :class:`~economize.Simulation`);
+            the registered kernels all store sparse tensors and leave it ``None``.
+        storage: How the stored weight looks to a kernel that reads it itself.
     """
 
     convert: Callable[[torch.Tensor], torch.Tensor]
@@ -69,7 +69,7 @@ SEMI_STRUCTURED_KERNELS: Registry[SemiStructuredKernel] = Registry(
 )
 
 #: Kernels ``"auto"`` times, in order of preference on ties.
-AUTO_CANDIDATES: tuple[str, ...] = ("dense", "cusparselt", "cutlass")
+AUTO_CANDIDATES: tuple[str, ...] = ("cusparselt", "cutlass")
 #: Token counts (rows of the activation) ``"auto"`` times each kernel at; the summed time decides.
 AUTO_TOKENS: tuple[int, ...] = (1, 8)
 
@@ -116,16 +116,6 @@ SEMI_STRUCTURED_KERNELS.register(
     "cutlass",
     SemiStructuredKernel(convert=_cutlass_convert, available=_sm80, description="CUTLASS sparse tensor cores"),
 )
-SEMI_STRUCTURED_KERNELS.register(
-    "dense",
-    SemiStructuredKernel(
-        convert=lambda weight: weight,
-        available=lambda device: device.type == "cuda",
-        description="keep the masked dense weight (cuBLAS); same function, dense speed",
-        simulation=Simulation(Saving.WEIGHT_MEMORY | Saving.COMPUTE, "keeps the masked dense weight"),
-        storage=WeightStorage.DENSE,
-    ),
-)
 
 
 def _time_ms(weight: torch.Tensor, inputs: Sequence[torch.Tensor], reps: int) -> float:
@@ -159,8 +149,11 @@ def auto_choice(
 ) -> str:
     """Name of the fastest of ``candidates`` for ``weight``'s shape, dtype and device at ``tokens`` rows.
 
-    Kernels that are unavailable or fail to convert or run on the shape are skipped; ``"dense"`` always works, so a
-    choice always exists. The result is cached per (shape, dtype, device name, candidates, tokens) for the process.
+    Kernels that are unavailable or fail to convert or run on the shape are skipped. The result is cached per
+    (shape, dtype, device name, candidates, tokens) for the process.
+
+    Raises:
+        ConfigError: No candidate stores the weight (the shape is not supported by any sparse kernel).
     """
     device = weight.device
     key = (tuple(weight.shape), weight.dtype, torch.cuda.get_device_name(device), tuple(candidates), tuple(tokens))
@@ -180,7 +173,12 @@ def auto_choice(
             logger.debug("semi-structured kernel %r unusable for %s: %s", name, tuple(weight.shape), error)
         finally:
             stored = None  # free a sparse copy before the next candidate
-    best = min(timings, key=timings.__getitem__) if timings else "dense"
+    if not timings:
+        raise ConfigError(
+            f"no semi-structured kernel of {', '.join(candidates)} stores a {tuple(weight.shape)} {weight.dtype} "
+            f"weight on {torch.cuda.get_device_name(device)}; exclude that map from pruning (PruneConfig.exclude)"
+        )
+    best = min(timings, key=timings.__getitem__)
     logger.info(
         "semi-structured kernel for %s %s: %s (%s)",
         tuple(weight.shape),
@@ -206,6 +204,6 @@ SEMI_STRUCTURED_KERNELS.register(
     SemiStructuredKernel(
         convert=_auto_convert,
         available=lambda device: device.type == "cuda",
-        description="time dense / cuSPARSELt / CUTLASS per weight shape at decode token counts and keep the fastest",
+        description="time cuSPARSELt / CUTLASS per weight shape at decode token counts and keep the faster",
     ),
 )

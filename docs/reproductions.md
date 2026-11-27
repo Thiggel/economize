@@ -15,9 +15,10 @@ The studies below were measured with the evaluation harness of the economize aut
 public, so each study's command names the harness's entry point. The result files list the full configuration of every
 variant, which together with the configuration lines of each study is enough to rerun a study with the public API (`economize.apply` or `economize.load`, see [Weights and activations](weights.md) and [Drafters](drafters.md)).
 economize was released under the name effkit before version 0.3.0, so the result files of version 0.2.0 were produced
-by effkit 0.2.0; their copies here rename that key. The quantization studies use the reference numerics of each format
-(`backend="fake"`), which reproduce the quantized model's outputs without its memory saving, so they measure quality
-only. The drafting studies measure wall-clock speed, and [Benchmarks](benchmarks.md) explains why the speed of a
+by effkit 0.2.0; their copies here rename that key. The quantization studies used the dequantized reference numerics of each
+format (`backend="fake"` of economize 0.7 and earlier, since removed), which reproduce the quantized model's outputs
+without its memory saving, so they measure quality only. A rerun with the current API uses a kernel backend
+(`backend="auto"`), whose outputs match the reference to kernel rounding. The drafting studies measure wall-clock speed, and [Benchmarks](benchmarks.md) explains why the speed of a
 drafter depends on the stack around it.
 
 <!-- reproductions-table -->

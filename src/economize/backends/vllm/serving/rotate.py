@@ -8,7 +8,7 @@ with no change. An online rotation (``x -> x H`` in front of a linear map) is se
   under ``<map>.<scheme>_input.weight``. vLLM's compressed-tensors ``HadamardTransform`` then applies its
   ``hadacore_transform`` kernel to the map's input (normalized, ``x @ H / sqrt(b)``, the transform economize's
   hook computes) and feeds the result to the quantized GEMM. vLLM 0.30 supports this with tensor parallelism 1 only.
-* otherwise (``quant`` with ``backend="fake"``, or a map ``quant`` left out): the rotation is folded back, and the
+* otherwise (no ``quant``, or a map ``quant`` left out): the rotation is folded back, and the
   dense weight ``W' H`` (``W'`` the rotated weight) is served without a transform. The outputs are the same, since
   ``H`` is symmetric and orthogonal.
 """

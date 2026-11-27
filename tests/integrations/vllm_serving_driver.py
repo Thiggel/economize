@@ -116,8 +116,8 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
     from economize.techniques.lookup.config import LookupConfig
     from economize.techniques.lowrank.config import LowRankConfig
     from economize.techniques.medusa import MedusaConfig
-    from economize.techniques.prune.config import DepthPruneConfig, PruneConfig
-    from economize.techniques.quant.config import DraftQuantConfig, QuantConfig
+    from economize.techniques.prune.config import DepthPruneConfig
+    from economize.techniques.quant.config import QuantConfig
     from economize.techniques.redrafter import RedrafterConfig
     from economize.techniques.rest.config import RestConfig
     from economize.techniques.sparsity.config import TealConfig
@@ -276,9 +276,7 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
         "free": lambda base, tok, args: economize.apply(
             base, FreeConfig(exit_layer=base.config.num_hidden_layers // 2, head="shared")),
         "jump": lambda base, tok, args: _trained_jump(base, args),
-        "jump_draft_int8": lambda base, tok, args: _trained_jump(base, args, DraftQuantConfig(format="int8")),
         "jump_kv_fp8": lambda base, tok, args: _trained_jump(base, args, FP8KVConfig()),
-        "quant_fake_int4": lambda base, tok, args: economize.apply(base, QuantConfig(format="int4", group_size=128, backend="fake")),
         "quant_ct_int4": lambda base, tok, args: economize.apply(base, ct("int4")),
         # kernel backends: the export reads the codes back from the packed weights (GPU-only modules)
         "quant_marlin_int4": lambda base, tok, args: economize.apply(
@@ -290,8 +288,6 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
         # economize's linear method: factored maps (vLLM's fused maps hold factored and dense shards)
         "lowrank": lambda base, tok, args: economize.apply(base, LowRankConfig(compression=0.2),
                                                            calibration=_calibration(tok)),
-        "wanda": lambda base, tok, args: economize.apply(base, PruneConfig(method="wanda", sparsity=0.3, semi_structured=False),
-                                                         calibration=_calibration(tok)),
         "depth_prune": lambda base, tok, args: economize.apply(base, DepthPruneConfig(num_blocks=2),
                                                                calibration=_calibration(tok)),
         "kv_fp8": lambda base, tok, args: economize.apply(base, FP8KVConfig()),

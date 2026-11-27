@@ -22,7 +22,7 @@ from economize.backends import UnsupportedBackendError
 from economize.backends.vllm.extensions import VLLM_EXTENSIONS
 from economize.backends.vllm.linear import QUANT_METHOD
 from economize.backends.vllm.linear.factored import Unit, factored_linear, layer_units
-from economize.backends.vllm.serving import Support, check_servable, to_vllm
+from economize.backends.vllm.serving import check_servable, to_vllm
 from economize.errors import ConfigError
 from economize.techniques.jump import JumpConfig
 from economize.techniques.lowrank.config import LowRankConfig
@@ -119,23 +119,17 @@ def test_teal_thresholds_the_two_factors(tiny_dir: Path, tmp_path: Path) -> None
     assert set(_quantization(plan)) == {"quant_method", "teal", "lowrank"}
 
 
-def test_a_lora_jump_drafter_multiplies_the_factors_out(tiny_dir: Path, tmp_path: Path) -> None:
+def test_a_lora_jump_drafter_is_refused(tiny_dir: Path) -> None:
+    """Merging the LoRA updates would multiply the factors out into dense weights, so the pair is refused."""
     jump = JumpConfig(target_layer=1, source_layer=2, exit_layer=4, adaptation="lora", lora_rank=4)
     model = _lowrank(tiny_dir, jump)
-    assert check_servable(model)["lowrank"] is Support.DENSIFIED
-    plan = to_vllm(model, tmp_path / "out")
-    assert plan.techniques["lowrank"] == "densified"
-    assert any("lora" in note for note in plan.notes["lowrank"])
-    assert "quantization_config" not in json.loads((Path(plan.model) / "config.json").read_text())
-    reloaded = _base(Path(plan.model))
-    assert set(reloaded.state_dict()) == set(make_tiny_model().state_dict())
-    with torch.no_grad():
-        torch.testing.assert_close(reloaded(TOKENS).logits, base_model_of(model)(TOKENS).logits, atol=1e-4, rtol=1e-4)
+    with pytest.raises(UnsupportedBackendError, match="adaptation='lora'"):
+        check_servable(model)
 
 
 def test_a_compressed_tensors_base_is_refused(tiny_dir: Path, tmp_path: Path) -> None:
-    model = _lowrank(tiny_dir, QuantConfig(format="int4", group_size=32, backend="compressed-tensors"))
-    with pytest.raises(UnsupportedBackendError, match="one quantization method per model"):
+    model = _lowrank(tiny_dir, QuantConfig(format="int8", group_size=None, backend="compressed-tensors"))
+    with pytest.raises(UnsupportedBackendError, match="one linear method per model"):
         check_servable(model)
 
 
