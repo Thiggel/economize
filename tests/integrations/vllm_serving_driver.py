@@ -19,7 +19,8 @@ amplify rounding differences: an entry within rounding of its threshold flips, a
 following layers and the cache, so two correct implementations drift apart after a few tokens. Its tests compare
 the drift of vLLM from HF with HF's own drift under a change of attention kernel. ``--single`` decodes the prompts
 one request at a time (no batch composition effects), ``--ieee-attention`` makes vLLM's Triton attention kernels
-multiply float32 inputs in IEEE precision (Triton's default for float32 ``tl.dot`` is TF32).
+multiply float32 inputs in IEEE precision (Triton's default for float32 ``tl.dot`` is TF32). ``--kv-pages`` records
+the engine's KV cache: its pages and page size and every attention layer's cache tensor (shape and bytes).
 """
 
 from __future__ import annotations
@@ -313,8 +314,14 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
         "kivi_fused": lambda base, tok, args: fused(base, kivi_fused),
         "kivi_eagle3": lambda base, tok, args: eagle3(base, tok, args, kivi),
         "kivi_fused_eagle3": lambda base, tok, args: eagle3(fused_base(base), tok, args, kivi_fused),
-        "kivi_fused_early_exit": lambda base, tok, args: fused(
-            base, kivi_fused, EarlyExitConfig(exit_layer=base.config.num_hidden_layers // 2)),
+        # drafters close to the full model, so that vLLM accepts drafts and a verification pass commits several
+        # tokens (the KIVI frontiers then move by more than one position per pass)
+        "kivi_early_exit_top": lambda base, tok, args: economize.apply(
+            base, kivi, EarlyExitConfig(exit_layer=base.config.num_hidden_layers - 1)),
+        "kivi_layer_skip": lambda base, tok, args: economize.apply(
+            base, kivi, LayerSkipConfig(skip_layers=(base.config.num_hidden_layers // 2,))),
+        "kivi_fused_layer_skip": lambda base, tok, args: fused(
+            base, kivi_fused, LayerSkipConfig(skip_layers=(base.config.num_hidden_layers // 2,))),
         "kivi_fused_jump": lambda base, tok, args: _trained_jump(fused_base(base), args, kivi_fused),
         # TEAL (economize's linear method): dense prompts and thresholded decoding rows; float32 runs the masked
         # dense map, bfloat16 TEAL's sparse GEMV against the HF runtime with the same kernel
@@ -428,6 +435,18 @@ def _kv_scales(model: Any) -> list[list[float]]:
             for _, module in model.named_modules() if hasattr(module, "_k_scale_float")]
 
 
+def _kv_pages(model: Any) -> list[list[Any]]:
+    """``[name, shape, bytes]`` of every module's bound KV cache tensor, in module order (runs inside the worker)."""
+    layers = []
+    for name, module in model.named_modules():
+        cache = getattr(module, "kv_cache", None)
+        if isinstance(cache, (list, tuple)):
+            cache = cache[0] if cache else None
+        if isinstance(cache, torch.Tensor) and cache.numel():
+            layers.append([name, list(cache.shape), cache.numel() * cache.element_size()])
+    return layers
+
+
 #: Recipes whose modules hold CUDA kernel weights that cannot move to the CPU.
 GPU_ONLY_RECIPES = {"quant_marlin_int4", "quant_machete_int4"}
 
@@ -449,6 +468,7 @@ def main() -> None:
     parser.add_argument("--eager", action="store_true")
     parser.add_argument("--attention-backend", default=None, help="e.g. TRITON_ATTN (vLLM attention_config.backend)")
     parser.add_argument("--kv-scales", action="store_true", help="record the KV scales vLLM loaded")
+    parser.add_argument("--kv-pages", action="store_true", help="record vLLM's KV pages and cache tensors")
     parser.add_argument("--teacher", action="store_true", help="teacher-force vLLM's tokens through the HF runtime")
     parser.add_argument("--single", action="store_true", help="decode the prompts one request at a time")
     parser.add_argument("--ieee-attention", action="store_true", help="IEEE float32 dots in vLLM's Triton kernels")
@@ -490,13 +510,17 @@ def main() -> None:
         extra["attention_config"] = {"backend": args.attention_backend}
     if args.tp > 1:
         extra["tensor_parallel_size"] = args.tp
-    if args.kv_scales:  # apply_model sends a function to the engine core
+    if args.kv_scales or args.kv_pages:  # apply_model sends a function to the engine core
         os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     llm = plan.llm(max_model_len=1024, seed=0, disable_log_stats=False, enforce_eager=args.eager,
                    gpu_memory_utilization=float(os.environ.get("ECONOMIZE_VLLM_GPU_UTIL", "0.4")), **extra)
     llm.generate(PROMPTS[:1], SamplingParams(temperature=0, max_tokens=8), use_tqdm=False)  # warm-up
     if args.kv_scales:
         result["vllm_kv_scales"] = llm.apply_model(_kv_scales)[0]
+    if args.kv_pages:
+        cache_config = llm.llm_engine.vllm_config.cache_config
+        result["kv_pages"] = {"num_gpu_blocks": int(cache_config.num_gpu_blocks or 0),
+                              "block_size": int(cache_config.block_size), "layers": llm.apply_model(_kv_pages)[0]}
     # with --hf, EOS is masked as HF's min_new_tokens masks it in the reference (ignore_eos alone still emits it)
     params = SamplingParams(temperature=0, max_tokens=args.max_tokens, ignore_eos=True, logprobs=TOP,
                             min_tokens=args.max_tokens if args.hf else 0)

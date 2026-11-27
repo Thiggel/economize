@@ -1,4 +1,4 @@
-"""KIVI on vLLM: an attention backend over a paged cache whose committed tokens are quantized in place.
+"""KIVI on vLLM: an attention backend whose paged KV cache holds only KIVI's packed codes, scales and zero points.
 
 The package registers the vLLM extension ``kivi`` (see :mod:`economize.backends.vllm.extensions`). Its install step
 registers :class:`~economize.backends.vllm.kivi.backend.EconomizeKIVIBackend` as one of the backends behind vLLM's
@@ -6,9 +6,13 @@ registers :class:`~economize.backends.vllm.kivi.backend.EconomizeKIVIBackend` as
 ``CUSTOM`` backend and carries the ``economize_kivi`` entry in its ``additional_config``, which
 :func:`economize.backends.vllm.serving.to_vllm` writes for a model with the ``kivi`` or ``kivi_fused`` technique.
 
-* :mod:`.layout`: the cell layout, the engine settings and the torch reference (no vLLM, no triton).
-* :mod:`.kernels`: the Triton kernels (flag clearing, quantization of committed tokens, paged KIVI attention).
-* :mod:`.backend`: the vLLM backend, metadata builder and attention implementation (imports vLLM).
+* :mod:`.layout`: the compact cell layout and the engine settings (no vLLM, no triton).
+* :mod:`.kernels`: the Triton kernels (quantization of the tokens that leave the full-precision residual into the
+  pages, and paged KIVI attention over the pages and the residual ring).
+* :mod:`.backend`: the vLLM backend, metadata builder and attention implementation (imports vLLM). The backend
+  shrinks the KV cache spec of every attention layer to the compact cell, so vLLM allocates only the packed codes,
+  scales and zero points.
+* :mod:`._reference`: the torch definition the kernels are tested against (private).
 
 Importing the package does not import vLLM.
 """

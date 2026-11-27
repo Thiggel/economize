@@ -137,8 +137,9 @@ engine and speculative fields against vLLM 0.30's names, the FR-Spec d2t / t2d a
 refusal, the plan round trip and the open-closed override. The exporters' own tests (`test_vllm_eagle3_export.py`,
 `test_vllm_medusa_export.py`, `test_vllm_export.py`) and the GPU tests (`test_vllm_gpu.py`) cover vLLM itself.
 `test_vllm_kivi.py` (CPU) checks KIVI's cell layout and torch reference against economize's `KIVICache`, the plans and
-refusals and the backend hooks; `test_vllm_kivi_gpu.py` checks the paged quantization (in one pass and a few tokens at
-a time) and the paged KIVI kernel against economize's HF kernel on the same cells. `test_vllm_sharding.py` checks that
+refusals and the backend hooks; `test_vllm_kivi_gpu.py` runs the cache update and attention kernels like an engine
+(shuffled pages, reused ring rows, joining and finishing requests, speculative passes, CUDA graph replay) and checks
+every cache byte, the ring, the frontiers and the attention output against the torch reference after every pass. `test_vllm_sharding.py` checks that
 the head shards of a drafter's own attention layer concatenate to the unsharded attention, and `test_vllm_kv_evict.py`
 the block-table compaction of StreamingLLM against the uncompacted mask.
 
@@ -160,36 +161,36 @@ Adapters that need a particular attention backend name the backends they accept,
 `scale="token"` accepts `TRITON_ATTN` and `CUSTOM` (vLLM's other backends read no `fp8_per_token_head` cache), and
 `kv_evict` accepts only `CUSTOM`, so the two together run on economize's streaming backend.
 
-KIVI (`kivi`, `kivi_fused`) runs on economize's `CUSTOM` attention backend (`backends/vllm/kivi/`). The backend
-widens every cell of vLLM's paged cache (one per page, KV head and token) to KIVI's packed form: the dense K/V that
-vLLM writes, followed by the codes, scales, zero points and two flags of the packed key and value
-(`kivi.layout.CellLayout`). Keys are quantized per channel over groups of `group_size` tokens and values per token
-over groups of `group_size` channels; the page size is a multiple of `lcm(16, group_size)`, so a key group never
-spans two pages. Before the first covered layer of a target pass attends, `quantize_committed` quantizes, for every
-decoding request with `c` tokens before the pass, the keys below `(c // R) * R` and the values below `c - R`
-(`R = residual_length`), which is where `KIVICache` in economize's runtime moves its frontier, and overwrites the
-dense entry of each quantized cell with its dequantized value. `kivi` then attends with vLLM's Triton kernel over the
-dense entries, which hold the fake-quantized cache of HF `kivi`. `kivi_fused` attends, on batches in which every
-request decodes with at most 64 queries (so verification passes too), with a paged port of economize's `kivi_fused`
-Triton kernel (`kivi.kernels.paged_kivi_attention`: the split kernel and merge of
-`economize.attention.kivi.kivi_decode_attention`, reading codes, scales and dense entries through vLLM's block
-table), and uses the Triton kernel on prefill and mixed batches. On the same cells its output equals the HF kernel's bit
-for bit in float32 and lies within one unit in the last place in float16 and bfloat16, where the two kernels'
-tensor-core dots round their float32 partial sums differently (`test_vllm_kivi_gpu.py`).
+KIVI (`kivi`, `kivi_fused`) runs on economize's `CUSTOM` attention backend (`backends/vllm/kivi/`). Its KV cache
+spec declares `state_content_bytes`, so each cell of vLLM's paged cache (one per page, KV head and token) holds only
+KIVI's packed form (`kivi.layout.CellLayout`): the key and value codes, the token's value scales and zero points, and
+`ceil(2 D / group_size)` slots of its key group's per-channel scales and zero points (fp16 in an fp16 cache, fp32
+otherwise), padded to 16 bytes. vLLM then sizes the cache from that cell. Keys are quantized per channel over groups
+of `group_size` tokens and values per token over groups of `group_size` channels; the page size is
+`lcm(16, group_size)`, so a key group never spans two pages. The tokens above the frontiers live in full precision in
+a ring of `residual_length + 2 (1 + k)` slots per request, layer and KV head (`k` speculative tokens), indexed by the
+V2 model runner's request index and allocated before vLLM profiles its memory, together with each row's frontiers.
 
-Only committed tokens are quantized, so a rejected draft needs no rollback: its cell is rewritten, and its flags
-cleared, by the pass that writes the next token there. A drafter's own passes leave the cache alone (economize's plugin
-drafters mark their metadata builders through `custom_attention.mark_draft_builders`, and EAGLE-3's layers lie
-beyond the target's), so EAGLE-3 and early exit serve losslessly on the KIVI cache. A
-prefilling request is not quantized (HF quantizes at its first decoding pass too), and a request that vLLM preempts
-and recomputes is quantized again from its recomputed K/V. Under CUDA graphs the kernels read only persistent buffers
-(the block table, query offsets, sequence lengths and the builder's prefill flags); capture runs with sequence length
-1, where nothing is quantized. Prefix caching is off, since a shared block would belong to requests whose frontiers
-differ. Sliding-window layers are refused (vLLM frees the pages a window has left, and the frontier walks back over
-them), as are `kv_evict` (one attention backend per engine) and `dflash`. Because each cell keeps its dense entry,
-the cache holds fewer tokens than vLLM's dense cache; KIVI on vLLM reproduces KIVI's numbers and, with `kivi_fused`,
-reads fewer bytes per decoding step, and freeing the dense entries would need vLLM's cache write and every prefill
-kernel to read the packed form.
+`kivi.kernels.update_cache` runs at every layer before attention: it writes the pass's K/V into the ring and, for a
+request with `c` tokens before the pass, packs the keys below `(c // R) * R` and the values below `c - R`
+(`R = residual_length`) out of the ring into their cells, which is where `KIVICache` in economize's runtime moves its
+frontier. A prompt pass quantizes its own frontiers straight from the pass's K/V. The packing uses the arithmetic of
+`economize.techniques.kv_quant.kivi.quantize`, and the GPU tests check every written byte against the torch
+definition in `kivi._reference`. `kivi.kernels.kivi_attention` then attends over the dequantized codes below the
+frontiers, the ring up to the pass, and the pass's own K/V (causal, GQA, sinks and soft-capping), with a
+query-tiled path for long prompts. A cell is written once, when its token leaves the residual, and nothing else ever
+reads or writes the dense K/V vLLM would have stored.
+
+Draft passes of a self-drafter (early exit, layer skip, FREE) run the same backend with the target's request
+index and write only the ring, so a rejected draft needs no rollback. A verification pass moves the frontiers once
+for its `1 + k` positions, so speculative decoding quantizes some tokens a pass later than plain KIVI decoding and its
+tokens can differ where the two round differently. Drafters with attention layers or proposers of their own (EAGLE-3,
+Medusa, draft models, n-gram lookup) are refused, as are layer subsets (every attention layer gets the compact cell),
+sliding-window layers (vLLM frees the pages a window has left), `kv_evict` (one attention backend per engine) and
+`dflash`. Prefix caching and chunked prefill are off, since a shared block or a split prompt would see frontiers of
+another request or pass. A request that vLLM preempts and recomputes is quantized again from its recomputed K/V.
+Under CUDA graphs the kernels read only persistent buffers (block table, query offsets, sequence lengths, request
+indices, ring and state).
 
 StreamingLLM (`kv_evict` with `method="streaming"`) runs on economize's `CUSTOM` attention backend. It is vLLM's
 Triton attention whose reference sliding-window mask lets a decoding query at position `q` read key `j` when
