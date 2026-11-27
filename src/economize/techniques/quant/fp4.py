@@ -39,7 +39,7 @@ import torch
 from torch import Tensor
 
 from ...errors import ConfigError
-from .grid import FP8_E4M3_MAX, QUANT_FORMATS, QParams, QuantGrid
+from .grid import FP8_E4M3_MAX, QUANT_FORMATS, QParams, QuantGrid, div_scalar
 
 __all__ = [
     "E2M1_VALUES",
@@ -205,7 +205,7 @@ class Nvfp4Grid(Fp4Grid):
         w = w.float()
         global_scale = self.global_scale if self.global_scale is not None else nvfp4_global_scale([w])
         gs = torch.tensor(global_scale, dtype=torch.float32, device=w.device)
-        local = gs * (w.abs().amax(1, keepdim=True) / FP4_E2M1_MAX)
+        local = gs * div_scalar(w.abs().amax(1, keepdim=True), FP4_E2M1_MAX)
         local = local.clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn).float()
         local = torch.where(local == 0, torch.full_like(local, _NVFP4_ZERO_SCALE), local)
         return QParams(local / gs)

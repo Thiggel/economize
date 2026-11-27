@@ -43,11 +43,21 @@ __all__ = [
     "QuantGrid",
     "QuantizedWeight",
     "bind_shards",
+    "div_scalar",
     "make_grid",
     "quantize_rtn",
 ]
 
 FP8_E4M3_MAX = 448.0
+
+
+def div_scalar(x: Tensor, divisor: float) -> Tensor:
+    """``x / divisor`` rounded the same on every device: CUDA divides a tensor by a Python scalar as a multiply by the
+    float32 reciprocal, which misses the exact quotient in the last bit for most values (65% of the int4 scales of
+    Qwen2.5-0.5B), while a divisor tensor on the same device divides exactly there as on the CPU. Codes then do not
+    depend on where a model is quantized and match the GPTQ reference quantizer.
+    """
+    return x / torch.tensor(divisor, dtype=x.dtype, device=x.device)
 
 
 @dataclass
@@ -176,7 +186,7 @@ class IntGrid(QuantGrid):
         degenerate = (xmin == 0) & (xmax == 0)
         xmin = torch.where(degenerate, -torch.ones_like(xmin), xmin)
         xmax = torch.where(degenerate, torch.ones_like(xmax), xmax)
-        scale = (xmax - xmin) / self.maxq
+        scale = div_scalar(xmax - xmin, self.maxq)
         zero = torch.full_like(scale, (self.maxq + 1) / 2) if self.symmetric else torch.round(-xmin / scale)
         return QParams(scale.float().unsqueeze(1), zero.float().unsqueeze(1))
 
@@ -205,7 +215,7 @@ class Fp8Grid(QuantGrid):
 
     def fit(self, w: Tensor) -> QParams:
         amax = w.float().abs().amax(1, keepdim=True)
-        return QParams(torch.where(amax > 0, amax / FP8_E4M3_MAX, torch.ones_like(amax)))
+        return QParams(torch.where(amax > 0, div_scalar(amax, FP8_E4M3_MAX), torch.ones_like(amax)))
 
     def encode(self, w: Tensor, params: QParams) -> Tensor:
         return (w.float() / params.scale).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
