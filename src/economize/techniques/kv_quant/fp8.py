@@ -9,6 +9,10 @@ maximum. The static scales are the ``k_scale`` / ``v_scale`` of an llm-compresso
 :func:`economize.backends.vllm.to_vllm` exports them. The inner cache stores the raw bytes (``uint8``), so the
 memory held is the memory an fp8 cache needs. Drafts, tree compaction and dropped rows are handled by the inner
 cache, with the scales following the same slots.
+
+A wrapper around the fp8 cache that stores layers in buffers of its own (the compact caches of ``kv_evict``,
+``kv_evict_fused`` and ``duo_attention``) stores them through :class:`FP8EntryCodec` instead: the same fp8 bytes,
+each followed by its token's fp32 scale under ``scale="token"``, decoded with the same arithmetic.
 """
 
 from __future__ import annotations
@@ -27,7 +31,8 @@ from ...core.technique import AttachContext, register_technique
 from ...errors import ConfigError
 from ...runtime import KVCache
 from ...validation import check_choice, check_layers
-from .._kv import CacheWrapper, KVCacheTechnique, SlotStore, check_positional, layer_indices
+from .._kv import CacheWrapper, EntryCodec, KVCacheTechnique, SlotStore, check_positional, layer_indices
+from .._kv.codec import Kind
 
 if TYPE_CHECKING:
     from torch import nn
@@ -38,6 +43,7 @@ __all__ = [
     "FP8_FORMATS",
     "FP8_SCALES",
     "FP8Cache",
+    "FP8EntryCodec",
     "FP8KVConfig",
     "FP8KVTechnique",
     "calibrate_kv_absmax",
@@ -140,6 +146,65 @@ def fp8_round_trip(x: torch.Tensor, format: str = "e4m3", scale: str = "none") -
     return fp8_decode(fp8_encode(x, dtype, s), dtype, s, x.dtype)
 
 
+class FP8EntryCodec(EntryCodec):
+    """The fp8 format of :class:`FP8Cache` applied entry by entry (see :mod:`economize.techniques._kv.codec`).
+
+    A code is the entry's fp8 bytes (``uint8``, one per channel) followed under ``scale="token"`` by the four bytes
+    of its fp32 scale, so that the code of every entry holds everything it needs to be decoded, whatever the owning
+    cache does with the entries around it. Encoding and decoding are :func:`fp8_encode` and :func:`fp8_decode` with
+    the scales :class:`FP8Cache` uses, so an entry reads back bit for bit as it would from the fp8 cache. Layers
+    the fp8 cache does not cover are stored as written.
+
+    Args:
+        fp8: The fp8 dtype.
+        scale: ``"none"``, ``"token"`` or ``"tensor"`` (:attr:`FP8KVConfig.scale`).
+        layers: The layers the fp8 cache acts on (``None``: all, :attr:`FP8Cache.layers`).
+        ring: The ring layers of the window cache, which it never covers (see :meth:`FP8Cache.covers`).
+        static: The per-layer key and value scales of ``scale="tensor"``.
+        dtypes: Layer -> dtype the layer wrote, filled on encoding (shared with the fp8 cache).
+    """
+
+    def __init__(self, fp8: torch.dtype, scale: str, layers: frozenset[int] | None, ring: frozenset[int],
+                 static: tuple[torch.Tensor, torch.Tensor] | None, dtypes: dict[int, torch.dtype]) -> None:
+        self.fp8 = fp8
+        self.scale = scale
+        self.layers = layers
+        self.ring = ring
+        self.static = static
+        self.dtypes = dtypes
+
+    def covers(self, layer_idx: int) -> bool:
+        """Whether entries of layer ``layer_idx`` are stored in fp8."""
+        return (self.layers is None or layer_idx in self.layers) and layer_idx not in self.ring
+
+    def _scale(self, kind: Kind, layer_idx: int, like: torch.Tensor) -> torch.Tensor | None:
+        return None if self.static is None else self.static[kind][layer_idx].to(like.device)
+
+    def encode(self, states: torch.Tensor, layer_idx: int, kind: Kind) -> torch.Tensor:
+        if not self.covers(layer_idx):
+            return states
+        self.dtypes.setdefault(layer_idx, states.dtype)
+        if self.scale != "token":
+            return fp8_encode(states, self.fp8, self._scale(kind, layer_idx, states))
+        scale = token_scale(states, self.fp8)
+        return torch.cat([fp8_encode(states, self.fp8, scale), scale.view(torch.uint8)], dim=-1)
+
+    def decode(self, codes: torch.Tensor, layer_idx: int, kind: Kind) -> torch.Tensor:
+        if not self.covers(layer_idx):
+            return codes
+        out = self.dtypes[layer_idx]
+        if self.scale != "token":
+            return fp8_decode(codes, self.fp8, self._scale(kind, layer_idx, codes), out)
+        dim = codes.shape[-1] - 4
+        scale = codes[..., dim:].contiguous().view(torch.float32)
+        return fp8_decode(codes[..., :dim], self.fp8, scale, out)
+
+    def entry_bytes(self, layer_idx: int, dim: int, dtype: torch.dtype) -> float:
+        if not self.covers(layer_idx):
+            return float(dim * torch.empty((), dtype=dtype).element_size())
+        return float(dim + (4 if self.scale == "token" else 0))
+
+
 class FP8Cache(CacheWrapper):
     """The cache of one generation stored in fp8 (see the module docstring)."""
 
@@ -195,6 +260,19 @@ class FP8Cache(CacheWrapper):
         if self.static is None:
             return None
         return self.static[kind][layer_idx].to(like.device)
+
+    def entry_codec(self) -> EntryCodec | None:
+        """The fp8 format as an :class:`FP8EntryCodec` for the layers a wrapper around this cache stores itself
+        (``None`` for a :attr:`draft_only` cache, whose exact passes read unquantized entries)."""
+        if self.draft_only:
+            return None
+        return FP8EntryCodec(self.fp8, self.config.scale, self.layers, self._ring_layers, self.static, self.dtypes)
+
+    def layer_bytes(self, layer_idx: int, keys: torch.Tensor,
+                    committed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if not self.covers(layer_idx) or layer_idx not in self.dtypes:
+            return None
+        return self._layer_bytes(layer_idx, keys, committed)
 
     def pass_begin(self, frontier: list[int | None]) -> None:
         self.account(frontier, self._layer_bytes)
@@ -265,6 +343,10 @@ class FP8KVTechnique(KVCacheTechnique):
         if not self.calibrated:
             raise ConfigError("kv_fp8 with scale='tensor' is not calibrated: attach it with calibration data")
         return self.key_scale.detach().float().cpu(), self.value_scale.detach().float().cpu()
+
+    @classmethod
+    def encodes_entries(cls, config: object) -> bool:
+        return True
 
     def make_wrapper(self, cache: KVCache) -> CacheWrapper:
         return FP8Cache(cache, self.config, layer_indices(self.config.layers, self.adapter), self.static_scales())

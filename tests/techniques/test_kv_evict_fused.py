@@ -63,11 +63,12 @@ def test_needs_a_method_that_selects_once() -> None:
             FusedKVEvictConfig(method=method)
 
 
-def test_is_exclusive_with_kv_quantizers_and_other_evictions() -> None:
+def test_is_exclusive_with_kivi_and_other_evictions() -> None:
     install()
-    for other in (KIVIConfig(), FP8KVConfig(), KVEvictConfig(**SETTINGS[0])):
+    for other in (KIVIConfig(), KVEvictConfig(**SETTINGS[0])):
         with pytest.raises(IncompatibleTechniquesError):
             economize.apply(make_tiny_model("economize"), FusedKVEvictConfig(**SETTINGS[0]), other)
+    assert economize.incompatibility(FusedKVEvictConfig(**SETTINGS[0]), FP8KVConfig()) is None
 
 
 @torch.no_grad()

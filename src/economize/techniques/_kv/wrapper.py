@@ -28,7 +28,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 
 import torch
 from torch import nn
@@ -37,6 +37,9 @@ from ...errors import IncompatibleTechniquesError
 from ...modules.kv_cache import write_slots  # re-exported: KV techniques import it from the package
 from ...modules.slot_gather import gather_slots
 from ...runtime import CacheSpec, KVCache, StaticKVCache, current_phase
+
+if TYPE_CHECKING:
+    from .codec import EntryCodec
 
 #: ``(layer_idx, key buffer, committed [B]) -> (stored bytes [B], uncompressed bytes [B])`` of one covered layer.
 LayerBytes = Callable[[int, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
@@ -412,11 +415,27 @@ class CacheWrapper(KVCache):
         element = keys.element_size() if dtype is None else torch.empty((), dtype=dtype).element_size()
         return 2.0 * committed * keys.shape[1] * keys.shape[3] * element
 
+    def entry_codec(self) -> EntryCodec | None:
+        """The storage format a wrapper around this one must apply to the entries it stores itself (see
+        :mod:`.codec`), or ``None`` (default) when this wrapper's format cannot be applied entry by entry, so that
+        such a wrapper refuses it. A wrapper that leaves the entries as they are returns an
+        :class:`~.codec.IdentityCodec`."""
+        return None
+
+    def layer_bytes(self, layer_idx: int, keys: torch.Tensor,
+                    committed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Stored and uncompressed bytes per row (as :data:`LayerBytes`) of a layer this wrapper stores in its own
+        format, for the :meth:`account` of a wrapper around it, or ``None`` (default) when the layer is stored as
+        its buffer says."""
+        return None
+
     def account(self, frontier: list[int | None], covered_bytes: LayerBytes) -> None:
         """Account one exact pass whose committed prefix of row ``b`` ends at ``frontier[b]``.
 
-        Layers the wrapper does not :meth:`cover <covers>` count as dense on both sides, and so does every layer of a
-        :attr:`draft_only` wrapper, since exact passes read the full cache there. For a covered layer,
+        Layers the wrapper does not :meth:`cover <covers>` count as the first inner wrapper that stores them in its
+        own format reports them (:meth:`layer_bytes`, for example quantized codes and scales) and as dense on both
+        sides otherwise, and so does every layer of a :attr:`draft_only` wrapper, since exact passes read the full
+        cache there. For a covered layer,
         ``covered_bytes(layer_idx, keys, committed)`` returns the stored and the uncompressed bytes per row
         (``[B]`` float64 tensors; ``committed`` is the frontier as a float64 tensor, 0 for padding rows).
         """
@@ -427,7 +446,7 @@ class CacheWrapper(KVCache):
             if self.covers(layer_idx) and not self.draft_only:
                 s, f = covered_bytes(layer_idx, keys, committed)
             else:
-                s = f = self.dense_bytes(keys, committed)
+                s, f = self._inner_bytes(layer_idx, keys, committed)
             stored += s
             full += f
         padding = [c is None for c in frontier]  # rows that only write padding are not accounted
@@ -436,6 +455,17 @@ class CacheWrapper(KVCache):
             [None if pad else v for pad, v in zip(padding, full.tolist())],
         )
         self.stats.allocated_bytes = max(self.stats.allocated_bytes, held_bytes(self))
+
+    def _inner_bytes(self, layer_idx: int, keys: torch.Tensor,
+                     committed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        cache = self.inner
+        while isinstance(cache, CacheWrapper):
+            reported = None if cache.draft_only else cache.layer_bytes(layer_idx, keys, committed)
+            if reported is not None:
+                return reported
+            cache = cache.inner
+        dense = self.dense_bytes(keys, committed)
+        return dense, dense
 
     def record_bytes(self, stored: Sequence[float | None], full: Sequence[float | None]) -> None:
         """Account one exact pass: ``stored[b]`` and ``full[b]`` bytes of committed entries of current row ``b``.

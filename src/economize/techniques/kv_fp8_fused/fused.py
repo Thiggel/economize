@@ -12,7 +12,7 @@ from ...core.metadata import Family, Saving, TechniqueInfo
 from ...core.technique import register_technique
 from ...errors import ConfigError, IncompatibleTechniquesError
 from ...runtime import KVCache
-from .._kv import CacheWrapper, layer_indices
+from .._kv import CacheWrapper, EntryCodec, layer_indices
 from ..kv_quant.fp8 import FP8Cache, FP8KVConfig, FP8KVTechnique
 
 if TYPE_CHECKING:
@@ -62,6 +62,11 @@ class FusedFP8Cache(FP8Cache):
         keys, values = self.inner.update(key_states, value_states, layer_idx, *args, **kwargs)
         return keys.view(self.fp8), values.view(self.fp8)
 
+    def entry_codec(self) -> EntryCodec | None:
+        """None: the fused kernel reads the fp8 buffers of this cache, which a wrapper storing layers in buffers of
+        its own would bypass, so such a wrapper refuses this cache."""
+        return None
+
 
 @register_technique
 class FusedFP8KVTechnique(FP8KVTechnique):
@@ -72,6 +77,10 @@ class FusedFP8KVTechnique(FP8KVTechnique):
     info = TechniqueInfo(family=Family.KV_QUANTIZATION, saves=Saving.KV_MEMORY | Saving.LATENCY, lossless=False)
     graph_safe: ClassVar[bool] = True  # scale="none": layers get fp8 views of the fixed buffers, no side state
     config: FusedFP8KVConfig
+
+    @classmethod
+    def encodes_entries(cls, config: object) -> bool:
+        return False  # the kernel reads this cache's own buffers; see FusedFP8Cache.entry_codec
 
     def make_wrapper(self, cache: KVCache) -> CacheWrapper:
         return FusedFP8Cache(cache, self.config, layer_indices(self.config.layers, self.adapter))

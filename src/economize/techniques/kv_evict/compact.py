@@ -17,6 +17,10 @@ the dense cache: the ones the original mask allows, minus the evicted range. Sin
 entry overwritten below the current cut is never visible again; an overwrite at or above the cut (a cycle longer
 than the headroom) sets a device flag, which the next pass boundary turns into a :class:`~economize.ConfigError`.
 
+The owned buffers hold the entries in the format of the cache's
+:attr:`~economize.techniques.kv_evict.EvictionCache.codec` (the fp8 bytes and scales of a ``kv_fp8`` cache it wraps,
+or the K/V as written), and attention gets them decoded.
+
 Three paths write a covered layer:
 
 * the first write of a generation (the prompt pass) attends over the new K/V only and keeps the sinks and the last
@@ -93,10 +97,11 @@ class CompactWindowCache(WindowEvictionCache):
         return torch.where(slots == self.trash_slot, torch.full_like(slots, self.physical_slots - 1), inner)
 
     def owned_buffers(self) -> dict[int, torch.Tensor]:
-        return {
-            layer: self.stand_in(keys.shape[0], keys.shape[1], self.num_slots, keys.shape[3], keys.dtype, keys.device)
-            for layer, keys in self._store.keys.items()
-        }
+        stand_ins = {}
+        for layer, keys in self._store.keys.items():
+            dim, dtype = self._stand_in_geometry(layer, keys)
+            stand_ins[layer] = self.stand_in(keys.shape[0], keys.shape[1], self.num_slots, dim, dtype, keys.device)
+        return stand_ins
 
     def _device(self) -> torch.device | None:
         buffers = self.positional_buffers()
@@ -223,25 +228,27 @@ class CompactWindowCache(WindowEvictionCache):
                 f"cache layer {layer_idx} was written without the kv_evict layer hook (compact storage needs it)"
             )
         kind, labels = route
+        key_codes, value_codes = self._encode(layer_idx, key_states, value_states)
         if kind == _FRESH:
-            self._prune_write(layer_idx, key_states, value_states)
-            return key_states, value_states
+            self._prune_write(layer_idx, key_codes, value_codes)
+            return self._decode(layer_idx, key_codes, value_codes)
         if kind == _NARROW:
-            return self._ring_write(layer_idx, key_states, value_states, labels)
+            return self._decode(layer_idx, *self._ring_write(layer_idx, key_codes, value_codes, labels))
         keys, values = self._owned(layer_idx)
-        keys = torch.cat([keys, key_states.to(keys.dtype)], dim=2)
-        values = torch.cat([values, value_states.to(values.dtype)], dim=2)
-        self._prune_write(layer_idx, key_states, value_states)
-        return keys, values
+        keys = torch.cat([keys, key_codes.to(keys.dtype)], dim=2)
+        values = torch.cat([values, value_codes.to(values.dtype)], dim=2)
+        self._prune_write(layer_idx, key_codes, value_codes)
+        return self._decode(layer_idx, keys, values)
 
     def write(self, layer_idx: int, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
         if not self._owns(layer_idx):
             super().write(layer_idx, key_states, value_states)
             return
-        self._store_write(layer_idx, key_states, value_states)
+        self._store_write(layer_idx, *self._encode(layer_idx, key_states, value_states))
 
     def _store_write(self, layer_idx: int, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
-        """Write a pass into the owned buffers without attending (into the ring if it fits the headroom)."""
+        """Write a pass's codes into the owned buffers without attending (into the ring if it fits the
+        headroom)."""
         slots = self._query_slots()
         if layer_idx in self._written and slots.shape[1] <= self.headroom:
             held = self._owned_held(layer_idx)
@@ -259,7 +266,7 @@ class CompactWindowCache(WindowEvictionCache):
             return super().read(layer_idx)
         if layer_idx not in self._store.keys:
             raise KeyError(f"layer {layer_idx} has not written to the cache yet")
-        keys, values = self._owned(layer_idx)
+        keys, values = self._decode(layer_idx, *self._owned(layer_idx))
         held = self._owned_held(layer_idx)
         return self._spread(keys, held), self._spread(values, held)
 
@@ -303,7 +310,7 @@ class CompactWindowCache(WindowEvictionCache):
     def _ring_write(
         self, layer_idx: int, key_states: torch.Tensor, value_states: torch.Tensor, labels: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Write a short pass into the ring in place and return the owned buffers of the active rows."""
+        """Write a short pass's codes into the ring in place and return the owned buffers of the active rows."""
         store = self._store
         keys, values, held = store.keys[layer_idx], store.values[layer_idx], store.held[layer_idx]
         slots = self._query_slots().to(held.device)
@@ -329,7 +336,7 @@ class CompactWindowCache(WindowEvictionCache):
         return sub_keys, sub_values
 
     def _prune_write(self, layer_idx: int, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
-        """Write a pass but keep only the sinks and the last ``ring`` entries of every row (eager paths)."""
+        """Write a pass's codes but keep only the sinks and the last ``ring`` entries of every row (eager paths)."""
         self._allocate(layer_idx, key_states)
         store = self._store
         keys, values, held = store.keys[layer_idx], store.values[layer_idx], store.held[layer_idx]

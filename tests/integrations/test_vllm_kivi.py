@@ -186,11 +186,16 @@ def test_kivi_with_a_self_drafter(tiny_dir: Path, tmp_path: Path) -> None:
 @pytest.mark.parametrize(("other", "match"), [
     (Eagle3Config(), "'eagle3' drafter"),
     (LookupConfig(max_ngram=4, min_ngram=2), "'lookup' drafter"),
-    (KVEvictConfig(recent=32), "one attention backend per engine"),
-], ids=["eagle3", "lookup", "kv_evict"])
-def test_other_drafters_and_eviction_are_refused(other: Any, match: str) -> None:
+], ids=["eagle3", "lookup"])
+def test_other_drafters_are_refused(other: Any, match: str) -> None:
     with pytest.raises(UnsupportedBackendError, match=match):
         check_servable(_model(KIVIConfig(), other))
+
+
+def test_eviction_is_refused_before_serving() -> None:
+    """KIVI and eviction do not combine on any runtime: ``apply`` refuses the pair, so it never reaches a plan."""
+    with pytest.raises(economize.IncompatibleTechniquesError, match="no single entry has a code of its own"):
+        _model(KIVIConfig(), KVEvictConfig(recent=32))
 
 
 def test_layer_subsets_are_refused() -> None:

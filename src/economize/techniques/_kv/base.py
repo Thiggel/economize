@@ -41,6 +41,14 @@ class KVCacheTechnique(Technique, ABC):
         super().__init__(config, adapter)
         self.last_stats = KVStats()
 
+    @classmethod
+    def encodes_entries(cls, config: TechniqueConfig | None) -> bool:
+        """Whether the wrapper of ``config`` (``None``: of any config) stores every entry in a format applied entry
+        by entry, which it provides to the wrappers around it as an :class:`~.codec.EntryCodec`
+        (:meth:`~.wrapper.CacheWrapper.entry_codec`). A technique whose wrapper stores layers in buffers of its own
+        (an eviction cache) combines with such a technique only. Default: ``False``."""
+        return False
+
     @abstractmethod
     def make_wrapper(self, cache: KVCache) -> CacheWrapper:
         """The wrapper of one generation's cache."""

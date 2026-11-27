@@ -401,10 +401,11 @@ def test_kv_cache_techniques_clash_by_family() -> None:
     families = {name: economize.TECHNIQUES.get(name).info.family for name in ("kivi", "kv_fp8", "kv_evict")}
     quantization, eviction = Family.KV_QUANTIZATION, Family.KV_EVICTION
     assert families == {"kivi": quantization, "kv_fp8": quantization, "kv_evict": eviction}
-    # eviction owns the buffers of the layers it stores, so it refuses to share the cache with another KV technique
-    for other in (KIVIConfig(), FP8KVConfig()):
-        with pytest.raises((IncompatibleTechniquesError, ConfigError), match="kv_evict"):
-            economize.apply(make_tiny_model(), other, KVEvictConfig(recent=8))
+    # eviction owns the buffers of the layers it stores: it combines with a quantizer that encodes entry by entry
+    # (kv_fp8, whose codec it stores) and refuses one that does not (KIVI groups keys over tokens)
+    with pytest.raises((IncompatibleTechniquesError, ConfigError), match="kv_evict"):
+        economize.apply(make_tiny_model(), KIVIConfig(), KVEvictConfig(recent=8))
+    assert economize.incompatibility(FP8KVConfig(), KVEvictConfig(recent=8)) is None
 
 
 # ---- H2O's attention tap and pending scores ----
