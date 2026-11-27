@@ -35,8 +35,8 @@ from economize.techniques.mlp_sparsity import (
     topk_mask,
 )
 from helpers import VOCAB, make_tiny_model
-from references import MaskedPruneConfig
 from reference_backends import ReferenceMlpBackend, ReferenceMlpOps
+from references import MaskedPruneConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 FAST_DEJAVU = dict(rank=16, fit_steps=60, fit_batch=128, fit_lr=1e-2)

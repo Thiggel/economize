@@ -13,8 +13,8 @@ import pytest
 import torch
 from torch import nn
 
-import references  # noqa: F401  (registers the test-only weight references)
 import reference_backends  # noqa: F401  (registers the test-only reference backends and draft view)
+import references  # noqa: F401  (registers the test-only weight references)
 from helpers import PROMPT_LEN, VOCAB, make_tiny_model
 
 # The models are tiny: more threads only add contention, which dominates on a loaded machine.
