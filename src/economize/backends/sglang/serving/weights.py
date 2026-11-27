@@ -144,11 +144,13 @@ class DepthPruneSglang(DelegatedSglang):
 
 @register_sglang_technique
 class LowRankSglang(SglangTechnique):
-    """``lowrank``: refused (SGLang has no linear-method plugin, so the factors would be multiplied out)."""
+    """``lowrank``: refused (SGLang has no registry for a custom linear method, so the factors would be multiplied
+    out)."""
 
     technique = "lowrank"
     role = Role.WEIGHTS
     support = Support.UNSUPPORTED
-    reason = ("SGLang has no plugin hook for a factored linear method, so the factors would be multiplied out into "
+    reason = ("SGLang 0.5.21 has no registry for a factored linear method (its quantization methods are a fixed "
+              "table of built-in configs), so the factors would be multiplied out into "
               "dense weights and the memory and compute saving lost; serve lowrank with vLLM (economize's "
               "factored linear method) or export it to ONNX Runtime")

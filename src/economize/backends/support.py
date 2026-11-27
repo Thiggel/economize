@@ -11,6 +11,8 @@ whether the engine serves the technique and how. :func:`serving_support` turns t
   uses this level: they serve a technique in its own format or refuse it);
 * an adapter that declares a ``simulation`` (or returns one from ``simulation_of`` for the configuration):
   :attr:`~SupportStatus.SIMULATED` with it;
+* an adapter with ``verified = False`` (a path economize writes from the engine's documented format but has not run
+  on the engine): :attr:`~SupportStatus.UNTESTED` where it would otherwise be real;
 * otherwise :attr:`~SupportStatus.REAL`.
 
 The level is the configured one when the configuration is known (an adapter's ``level`` reads only
@@ -43,7 +45,8 @@ class _Configured:
 class _Adapter(Protocol):
     """What :func:`serving_support` reads of an engine's technique adapter (a vLLM or SGLang ``*Technique``).
 
-    ``simulation_of`` and ``reason_of`` are optional and looked up with :func:`getattr`.
+    ``simulation_of``, ``reason_of`` and ``verified`` (default ``True``) are optional and looked up with
+    :func:`getattr`.
     """
 
     support: ClassVar[Support]
@@ -69,7 +72,11 @@ def serving_support(
     )
     explain = getattr(adapter, "reason_of", None)
     reason = explain(_Configured(config)) if explain is not None and config is not None else adapter.reason
-    return adapter_support(engine, technique, level, reason, simulation)
+    support = adapter_support(engine, technique, level, reason, simulation)
+    if support.status is SupportStatus.REAL and not getattr(adapter, "verified", True):
+        note = f"economize has not run {engine} on it"
+        return BackendSupport(SupportStatus.UNTESTED, f"{support.detail} ({note})" if support.detail else note)
+    return support
 
 
 def adapter_support(

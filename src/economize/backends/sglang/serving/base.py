@@ -85,6 +85,9 @@ class SglangTechnique:
     #: ``DENSIFIED``, what is not realized (:func:`economize.backend_support` then reports the SGLang path as
     #: simulated). ``DENSIFIED`` adapters need not set it.
     simulation: ClassVar[Simulation | None] = None
+    #: ``False`` for a path written from SGLang's documented format that economize has not run on SGLang
+    #: (:func:`economize.backend_support` then reports it as untested instead of real).
+    verified: ClassVar[bool] = True
 
     def level(self, technique: Configured) -> Support:
         """The support level of this configured technique."""

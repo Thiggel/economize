@@ -297,9 +297,12 @@ class TrtStreaming(StreamingWindowExport):
 _REFUSALS: dict[str, tuple[Role, str]] = {
     "eagle": (Role.DRAFTER, "TensorRT-LLM's EagleForCausalLM checkpoint layout is not written by economize; "
                             "convert the EAGLE weights with TensorRT-LLM's examples/eagle/convert_checkpoint.py"),
-    "eagle3": (Role.DRAFTER, "TensorRT-LLM runs EAGLE-3 in its PyTorch backend from a Hugging Face model and draft "
-                             "folder: export with economize.export(model, 'vllm', ...) and pass "
-                             "EagleDecodingConfig(speculative_model_dir=...) to its LLM API"),
+    "eagle3": (Role.DRAFTER, "TensorRT-LLM runs EAGLE-3 only in its PyTorch backend, which loads the target as a "
+                             "Hugging Face folder, while this export writes a trtllm-build checkpoint "
+                             "(transformer.layers.*) that the PyTorch backend cannot load; export the head with "
+                             "economize.export(model, 'vllm', ...) and pass the plain target folder and "
+                             "EagleDecodingConfig(speculative_model_dir=<drafter folder>, eagle3_one_model=False) "
+                             "to TensorRT-LLM's LLM API"),
     "hydra": (Role.DRAFTER, "TensorRT-LLM has no Hydra heads"),
     "redrafter": (Role.DRAFTER, "TensorRT-LLM's ReDrafter checkpoint layout is not written by economize"),
     "lookahead": (Role.DRAFTER, "TensorRT-LLM's lookahead decoding keeps its own n-gram pool; it differs from "

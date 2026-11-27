@@ -74,7 +74,7 @@ speed): a technique whose saving vLLM cannot keep is refused with the reason.
 | draft_model, placed_draft_model | drafter | A | `method="draft_model"`, draft LM saved to the plan | done |
 | pard | drafter | A | `method="draft_model"`, `parallel_drafting=True`, `pard_token` | done |
 | eagle3 | drafter | A | `method="eagle3"`, flat Llama draft config, aux layer ids, d2t / t2d | done |
-| eagle (EAGLE-1/2) | drafter | A | no exporter: official `yuhuili/EAGLE-*` heads run on vLLM's own `method="eagle"` without economize | refused |
+| eagle (EAGLE-1/2) | drafter | A | `method="eagle"` (exporter `vllm/eagle`: one-layer Llama draft config, `fc` and `layers.0` tensors, the target's embedding and LM head shared); a head without `fc` bias runs on vLLM's `EagleLlamaForCausalLM`, one with it on economize's plugin `EagleEconomizeLlamaForCausalLM`. EAGLE-2's dynamic tree is served as a chain; `zero_source_first=True` is refused | done |
 | frspec (around eagle3) | drafter | A | eagle3 with `draft_vocab_size`, d2t / t2d and the LM-head rows of the draft ids | done |
 | dflash | drafter | A | `method="dflash"` with the z-lab layout (`DFlashVllmExporter`, per-layer causality as in economize); `format="speculators"` for drafters whose layers all attend alike; mixed sliding/full layers set `VLLM_USE_V2_MODEL_RUNNER=1` | done |
 | medusa (own heads) | drafter | A | `method="medusa"`, top-1 chain (no static tree) | done |

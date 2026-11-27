@@ -1,10 +1,11 @@
-"""Drafters SGLang runs natively: n-gram lookup, a draft LM, EAGLE-3 (with FR-Spec), Gemma-4 assistant, vendor MTP
-and DFlash.
+"""Drafters SGLang runs natively: n-gram lookup, a draft LM, EAGLE-1/2, EAGLE-3 (with FR-Spec), Gemma-4 assistant,
+vendor MTP and DFlash.
 
 Each adapter sets SGLang's ``speculative_*`` server arguments (a chain of ``n`` drafts, ``topk=1``, ``n + 1``
 verified tokens) and writes the drafter under ``drafter/``. The draft checkpoints are the ones the vLLM layer writes
 (:mod:`economize.backends.vllm.serving.drafters`) where SGLang reads the same layout, and the SGLang exporters of
-:mod:`economize.backends.sglang.export` where it differs (EAGLE-3 aux layer ids and the shared head).
+:mod:`economize.backends.sglang.export` where it differs (EAGLE-3 aux layer ids and the shared head, EAGLE-1's
+architecture name and ``fc`` bias).
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ __all__ = [
     "DraftModelSglang",
     "DraftQuantSglang",
     "Eagle3Sglang",
+    "EagleSglang",
     "FRSpecSglang",
     "Gemma4AssistantSglang",
     "LookupSglang",
@@ -202,6 +204,39 @@ class Eagle3Sglang(_Drafter):
 
         target = builder.path(DRAFTER_DIR)
         Eagle3SglangExporter().export(technique, target, num_speculative_tokens=builder.num_speculative_tokens)
+        builder.set_engine("speculative_draft_model_path", str(target), owner=self.technique)
+
+
+@register_sglang_technique
+class EagleSglang(_Drafter):
+    """``eagle`` (EAGLE-1/2): SGLang's EAGLE-1 draft model (``LlamaForCausalLMEagle``, the exported folder of
+    :class:`~economize.backends.sglang.export.EagleSglangExporter`).
+
+    Written from SGLang's ``llama_eagle.py`` and not yet run on SGLang by economize, so
+    :func:`economize.backend_support` reports it as untested.
+    """
+
+    technique = "eagle"
+    support = Support.NATIVE
+    verified = False
+    reason = ("speculative_algorithm EAGLE (LlamaForCausalLMEagle: one-layer Llama draft config, fc and layers.0 "
+              "weights, a zero fc bias when the head has none, the target's embedding and LM head shared)")
+
+    def check(self, technique: Technique, builder: SglangPlanBuilder) -> None:
+        if getattr(technique.config, "zero_source_first", False):
+            raise UnsupportedBackendError("SGLang's EAGLE reads the target's state at the first draft step; an eagle "
+                                          "drafter trained with zero_source_first=True has no SGLang equivalent")
+
+    def contribute(self, technique: Technique, builder: SglangPlanBuilder) -> None:
+        builder.set_speculative("EAGLE", None, owner=self.technique)
+        builder.note(self.technique, "served as a chain (speculative_eagle_topk=1): EAGLE-2's dynamic tree is drafted "
+                                     "as num_speculative_tokens steps of its most likely token")
+
+    def export(self, technique: Technique, builder: SglangPlanBuilder) -> None:
+        from ..export import EagleSglangExporter
+
+        target = builder.path(DRAFTER_DIR)
+        EagleSglangExporter().export(technique, target, num_speculative_tokens=builder.num_speculative_tokens)
         builder.set_engine("speculative_draft_model_path", str(target), owner=self.technique)
 
 

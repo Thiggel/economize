@@ -124,7 +124,8 @@ def plain(workdir: Path) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("recipe", ["lookup", "lookup_latest", "lookahead_pool", "rest", "suffix_datastore",
-                                    "eagle3", "frspec", "medusa", "dflash", "dflash_mixed", "draft_model",
+                                    "eagle", "eagle_nobias", "eagle3", "frspec", "medusa", "dflash", "dflash_mixed",
+                                    "draft_model",
                                     "early_exit", "early_exit_lora", "layer_skip", "layer_skip_tail",
                                     "kangaroo", "knapspec", "hydra", "hydra_shared", "redrafter",
                                     "redrafter_shared", "hidden_transfer", "dmtd", "free"])

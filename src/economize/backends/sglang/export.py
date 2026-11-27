@@ -10,6 +10,8 @@
   norm. SGLang's draft worker owns its layers and KV cache, so the jump path cannot reference the target's layers
   as on vLLM; the embedding and the LM head are shared with the target.
 * ``"sglang/eagle3"`` (:class:`Eagle3SglangExporter`): an EAGLE-3 drafter for SGLang's ``LlamaForCausalLMEagle3``.
+* ``"sglang/eagle"`` (:class:`EagleSglangExporter`): an EAGLE-1/2 drafter for SGLang's ``LlamaForCausalLMEagle``
+  (``speculative_algorithm=EAGLE``), the vLLM folder with SGLang's architecture name and an ``fc.bias`` always.
 
 SGLang captures the input of its 0-indexed layer ``k + 1`` for aux id ``k``, which is ``h^{k+1}`` in economize's
 notation, so its ids are the vLLM ids minus one and the state after the last layer cannot be captured.
@@ -28,6 +30,8 @@ from ...errors import ConfigError
 from ...techniques.jump.export import CONFIG_KEY, JumpDrafterSpec
 from ..exporters import DrafterExporter, UnsupportedBackendError, register_exporter
 from ..vllm.dmtd.export import DmtdVllmExporter
+from ..vllm.eagle.export import CONFIG_KEY as EAGLE_CONFIG_KEY
+from ..vllm.eagle.export import EagleVllmExporter
 from ..vllm.eagle3.export import Eagle3VllmExporter
 from ..vllm.early_exit.export import EarlyExitVllmExporter
 from ..vllm.free.export import FreeVllmExporter
@@ -43,10 +47,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DRAFTER_ARCHITECTURE",
+    "EAGLE_ARCHITECTURE",
     "LAYER_CLASSES",
     "SGLANG_CONFIG_KEY",
     "DmtdSglangExporter",
     "Eagle3SglangExporter",
+    "EagleSglangExporter",
     "EarlyExitSglangExporter",
     "FreeSglangExporter",
     "JumpSglangExporter",
@@ -324,3 +330,42 @@ class Eagle3SglangExporter(Eagle3VllmExporter):
         if technique.lm_head is not None and "draft_vocab_size" not in config:
             config["draft_vocab_size"] = int(technique.draft_vocab_size)  # an own head is loaded from the folder
         return config
+
+
+#: SGLang's EAGLE-1 draft model (``sglang/srt/models/llama_eagle.py``).
+EAGLE_ARCHITECTURE = "LlamaForCausalLMEagle"
+
+
+@register_exporter("sglang", "eagle")
+class EagleSglangExporter(EagleVllmExporter):
+    """An EAGLE-1/2 drafter as SGLang's ``LlamaForCausalLMEagle`` folder (``speculative_algorithm=EAGLE``).
+
+    SGLang (read in 0.5.21 and 0.5.23, ``sglang/srt/models/llama_eagle.py``) builds the same draft as vLLM:
+    ``fc([E[x]; f])``, one Llama decoder layer whose first input norm is removed, the output ``hidden + residual``
+    without a final norm,
+    and the target's embedding and LM head (``set_embed_and_head``). It differs from the vLLM folder in two points:
+
+    * the architecture is named in the config (:data:`EAGLE_ARCHITECTURE`; SGLang renames no draft architecture);
+    * its ``fc`` always has a bias, so a drafter without one (``EagleConfig(fc_bias=False)``) is written with a zero
+      ``fc.bias``, and no economize block is needed.
+
+    Biased attention is written as for vLLM: SGLang's Llama attention puts a bias on ``qkv_proj`` and ``o_proj``
+    alike (``attention_bias``), and the drafter's absent ``o_proj`` bias is written as zeros. The config's
+    ``"bias"`` key, which SGLang also reads as the attention bias, is never written.
+    """
+
+    def build_config(self, model: nn.Module) -> dict[str, object]:
+        config = super().build_config(model)
+        config["architectures"] = [EAGLE_ARCHITECTURE]
+        config.pop(EAGLE_CONFIG_KEY, None)
+        rope = cast("Mapping[str, object]", config["rope_parameters"])
+        if "partial_rotary_factor" in rope:
+            config["partial_rotary_factor"] = rope["partial_rotary_factor"]  # SGLang's Llama reads it top level
+        return config
+
+    def live_tensors(self, model: nn.Module) -> dict[str, torch.Tensor]:
+        out = super().live_tensors(model)
+        if "fc.bias" not in out:
+            weight = out["fc.weight"]
+            out["fc.bias"] = weight.new_zeros(weight.shape[0])
+        return out

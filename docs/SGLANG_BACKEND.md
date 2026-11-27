@@ -81,18 +81,18 @@ served densified (multiplied out into dense weights that lose its saving).
 | gemma4_assistant | drafter | native | `NEXTN` with the assistant checkpoint |
 | draft_quant | draft option | unsupported | the drafter exports write dense float weights, so the drafter would run at dense cost |
 | early_exit, free, dmtd, layer_skip | drafter | plugin | economize's draft model class under `EAGLE3` (see above); the draft model holds dense copies of its layers, so on a compressed-tensors base only `adaptation="full"` is served |
-| eagle (EAGLE-1/2) | drafter | unsupported | no exporter: official `yuhuili/EAGLE-*` heads run on SGLang's own `EAGLE` algorithm without economize |
-| medusa, hydra | drafter | unsupported | SGLang 0.5.21 has no Medusa-style proposer |
+| eagle (EAGLE-1/2) | drafter | native, untested | `EAGLE` with a `LlamaForCausalLMEagle` folder (exporter `sglang/eagle`; a zero `fc` bias when the head has none), drafted as a chain (`speculative_eagle_topk=1`); not yet run on SGLang by economize |
+| medusa, hydra | drafter | unsupported | SGLang 0.5.21 ships no Medusa-style proposer, and its plugin registry (`SpeculativeAlgorithm.register`) takes a whole V2 worker, which economize does not register |
 | redrafter | drafter | unsupported | recurrent drafter with beam search is no SGLang algorithm |
 | hidden_transfer, pard | drafter | unsupported | parallel drafting in one pass; SGLang's proposers draft step by step |
-| kangaroo | drafter | unsupported | its adapter model over shallow target layers is no EAGLE draft model class |
+| kangaroo | drafter | unsupported | its adapter is an attention layer with its own KV over the state after layer l; economize's SGLang draft model hosts layers and a readout but no adapter attention |
 | knapspec | drafter | unsupported | the skip set changes while decoding; the draft model has a fixed layer list |
-| rest, suffix_decoding | drafter | unsupported | no suffix-array or suffix-tree proposer |
+| rest, suffix_decoding | drafter | unsupported | no suffix-array or suffix-tree proposer; `NGRAM`'s external corpus is JSONL text merged into the request trie, which is not REST's frequency trie over its datastore |
 | lookahead | drafter | unsupported | no pool filled by the verifier's Jacobi guesses |
 | hybrid | drafter | unsupported | two proposers in one engine |
 | kivi, kivi_fused | kv cache | unsupported | 2/4-bit per-channel keys need an own attention backend |
 | kv_evict, kv_evict_fused | kv eviction | unsupported | the radix KV pool has no eviction inside a request |
-| teal | forward | unsupported | no plugin point for a custom linear method |
+| teal | forward | unsupported | no registry for a custom linear method (SGLang's quantization methods are a fixed table of built-in configs) |
 | calm, skipdecode, mod, flexidepth, gateskip, loradrop | forward | unsupported | per-token depth, as on vLLM (class C) |
 
 Every unsupported drafter that vLLM serves names `economize.backends.vllm.serving` in its error.
