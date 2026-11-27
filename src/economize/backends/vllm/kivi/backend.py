@@ -1,29 +1,37 @@
-"""KIVI as a vLLM attention backend: vLLM's Triton attention over a paged cache that KIVI quantizes in place.
+"""KIVI as a vLLM attention backend: attention over a paged cache that holds only KIVI's packed tokens.
 
-Every cell of the cache (one per page, KV head and token) is widened to :class:`~.layout.CellLayout`: the dense K/V
-vLLM writes, followed by the codes, scales, zero points and two flags of KIVI's packed form. vLLM's own cache write
-fills the dense part and :func:`~.kernels.clear_flags` marks the new cells as full precision. Before the first covered
-layer of a target pass attends, :func:`~.kernels.quantize_committed` quantizes, for every request that decodes, the
-keys below ``(c // R) * R`` and the values below ``c - R`` (``c`` = tokens before the pass), exactly where
-:class:`economize.techniques.kv_quant.KIVICache` moves its frontier; each layer quantizes its own cache. The dense
-entry of a quantized cell is overwritten with the dequantized value, so the cache holds KIVI's numbers whichever
-kernel reads it:
+:meth:`EconomizeKIVIBackend.customize_spec` sets the cell of every attention layer to :class:`~.layout.CellLayout`
+(``state_content_bytes``): the 2/4/8-bit codes of a token's key and value, its value scales and zero points, and its
+share of its key group's scales and zero points. vLLM's block manager sizes the cache from that cell, so a page of
+the same token count takes a fraction of the bytes of a 16-bit page and the same memory holds several times as many
+pages (``num_gpu_blocks``). The pages keep no 16-bit copy of a token.
 
-* ``kivi`` attends with vLLM's Triton kernel over the dense entries (the fake-quantized cache of HF ``kivi``).
-* ``kivi_fused`` attends, on batches where every request decodes and at most 64 queries per request, with
-  :func:`~.kernels.paged_kivi_attention`, which reads the packed codes of quantized cells
-  (:func:`economize.attention.kivi.kivi_decode_attention` over pages); other batches use the Triton kernel.
+The ``R`` most recent tokens, which KIVI keeps in full precision, live outside the pages in a ring of
+:attr:`~.layout.KIVISettings.ring` slots per request and KV head (``[max_num_seqs, kv_heads, C, 2, D]`` in the
+model's dtype), with the quantization frontiers in a small int32 state (``[max_num_seqs, kv_heads, 2]``). Both are
+allocated per layer when the model's weights are loaded, before vLLM profiles its memory, so the cache is sized
+around them. A request's row is vLLM's persistent request index (``CommonAttentionMetadata.req_idx`` of the V2 model
+runner), which the metadata builder copies into a persistent device buffer that CUDA graphs replay.
 
-Speculative decoding needs no rollback: only committed tokens (below ``c``) are quantized, and a rejected draft's cell
-is rewritten (and its flags cleared) by the pass that writes the next token there. The passes of a drafter leave the
-cache alone: the builders of economize's jump drafter are marked by
-:func:`economize.backends.vllm.custom_attention.mark_draft_builders`, and EAGLE-3's layers lie beyond the target's.
-A request that is still prefilling is not quantized (HF quantizes at its first decoding pass too). Under CUDA graphs
-the kernels read only persistent buffers (vLLM's block table, query offsets and sequence lengths, and the builder's
-prefill flags), and capture runs with sequence lengths 1, where nothing is quantized.
+Every forward of a layer (vLLM's own cache write is skipped, ``forward_includes_kv_cache_update``):
 
-Prefix caching must be off (a cached block would be shared between requests whose quantization frontiers differ);
-:class:`economize.backends.vllm.serving.kivi.KIVIVllm` turns it off.
+1. :func:`~.kernels.update_cache`: on a target pass, quantize into the pages what crosses KIVI's frontiers (keys below
+   ``(c // R) * R``, values below ``c - R``, ``c`` = tokens before the pass, as in economize's HF ``KIVICache``; a
+   prompt pass quantizes its own keys and values up to the frontiers of the whole prompt), then write the pass's
+   keys and values into the ring. A drafter's pass (builders marked by
+   :func:`economize.backends.vllm.custom_attention.mark_draft_builders`) only writes the ring, at positions the
+   next verification pass rewrites.
+2. :func:`~.kernels.kivi_attention`: causal attention that dequantizes the codes of quantized tokens in registers,
+   reads the ring for the full-precision ones and the pass's own tensors for its new tokens.
+
+``kivi`` and ``kivi_fused`` run this same path (both are real packed storage; ``kivi_fused`` names the HF technique
+whose packed kernel this is).
+
+What is refused (:class:`economize.backends.vllm.serving.kivi.KIVIVllm` refuses it before an engine starts, the
+backend again at startup): prefix caching and chunked prefill (a page is quantized for one request's frontiers, and
+a prompt is quantized in one pass), sliding windows, ALiBi, KV sharing, cross / encoder attention, MLA, quantized
+outputs, multimodal prefix attention, context parallelism and data parallelism. A preempted request is recomputed
+from its prompt and quantized again, as a new request would be.
 
 Importing this module imports vLLM.
 """
@@ -31,11 +39,12 @@ Importing this module imports vLLM.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import numpy as np
 import torch
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionBackend,
     TritonAttentionImpl,
@@ -48,142 +57,167 @@ from .layout import SETTINGS, CellLayout, KIVISettings, cell_layout
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.attention.backend import AttentionLayer, CommonAttentionMetadata, MultipleOf
+    from vllm.v1.attention.backend import CommonAttentionMetadata, MultipleOf
     from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
     from vllm.v1.kv_cache_interface import AttentionSpec
 
-__all__ = ["MAX_FUSED_QUERIES", "EconomizeKIVIBackend", "EconomizeKIVIImpl", "EconomizeKIVIMetadataBuilder"]
+__all__ = ["EconomizeKIVIBackend", "EconomizeKIVIImpl", "EconomizeKIVIMetadataBuilder"]
 
 logger = logging.getLogger(__name__)
 
-#: Queries per request up to which ``kivi_fused`` attends with the packed kernel (spec verification fits).
-MAX_FUSED_QUERIES = 64
-_LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+#: Queries per request above which the attention launches only the row tiles each request has (prompt batches).
+_TILE_MAP_QUERIES = 64
+#: The ring row of every request row of the current pass, per device (``-1``: padding). Target builders write it,
+#: the drafter's builders of the same batch read it (vLLM's speculators pass no request index).
+_REQ_IDX: dict[torch.device, torch.Tensor] = {}
 
 
-def layer_index(name: str) -> int | None:
-    """The 0-indexed decoder layer of a vLLM attention layer name, or ``None``."""
-    match = _LAYER.search(name)
-    return int(match.group(1)) if match else None
-
-
-def _covers(settings: KIVISettings | None, name: str) -> bool:
-    index = layer_index(name)
-    return settings is not None and index is not None and settings.covers(index)
+def _settings() -> KIVISettings:
+    settings = SETTINGS.current()
+    if settings is None:
+        raise ConfigError("economize's vLLM KIVI backend runs without its additional_config entry "
+                          "(serve it through economize.backends.vllm.serving.to_vllm)")
+    return settings
 
 
 class EconomizeKIVIMetadataBuilder(TritonAttentionMetadataBuilder):
-    """Triton metadata plus what KIVI's kernels read: whether this pass quantizes, and the per-request prefill flags."""
+    """Triton's metadata plus what KIVI's kernels read: whether the pass quantizes, the request index and the key
+    extent of the launch."""
 
-    #: Whether this builder warned already about a pass without per-request prefill flags.
-    kivi_warned: bool = False
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    # draft steps rebuild their metadata, so every step reads the current request index
+    supports_draft_decode_metadata_update = False
 
     def __init__(self, kv_cache_spec: AttentionSpec, layer_names: list[str], vllm_config: VllmConfig,
                  device: torch.device) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.kivi = SETTINGS.bind(vllm_config)
-        self.kivi_covers = any(_covers(self.kivi, name) for name in layer_names)
-        self.kivi_keys = int(vllm_config.model_config.max_model_len)
-        self.kivi_prefill = torch.zeros(vllm_config.scheduler_config.max_num_seqs, dtype=torch.int32, device=device)
+        self.kivi = SETTINGS.bind(vllm_config) or _settings()
+        parallel = vllm_config.parallel_config
+        for name in ("data_parallel_size", "decode_context_parallel_size", "prefill_context_parallel_size"):
+            if int(getattr(parallel, name, 1) or 1) > 1:
+                raise ConfigError(f"economize's vLLM KIVI backend serves {name} = 1 only (its per-request ring is "
+                                  f"indexed by one runner's request table)")
+        rows = int(vllm_config.scheduler_config.max_num_seqs)
+        buffer = _REQ_IDX.get(device)
+        if buffer is None or buffer.shape[0] != rows:
+            buffer = _REQ_IDX[device] = torch.full((rows,), -1, dtype=torch.int32, device=device)
+        self.kivi_req_idx = buffer
 
     def build(self, common_prefix_len: int, common_attn_metadata: CommonAttentionMetadata,
               fast_build: bool = False) -> TritonAttentionMetadata:
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        rows = metadata.seq_lens.shape[0]
-        flags = common_attn_metadata.is_prefilling
-        quantize = self.kivi_covers and not is_draft_builder(self)
-        host = torch.ones(rows, dtype=torch.int32)
-        if flags is None:
-            if quantize and not self.kivi_warned:
-                self.kivi_warned = True
-                logger.warning("economize KIVI: this vLLM pass has no per-request prefill flags "
-                               "(common_attn_metadata.is_prefilling); its cache is left in full precision")
-        else:
-            count = min(rows, flags.shape[0])
-            host[:count] = flags[:count].to("cpu", torch.int32)
-            host[count:] = 0
-        self.kivi_prefill[:rows].copy_(host, non_blocking=True)
+        if common_prefix_len > 0:
+            raise ConfigError("economize's vLLM KIVI backend has no cascade attention (prefix caching is off)")
+        cam = common_attn_metadata
+        metadata = super().build(common_prefix_len, cam, fast_build)
+        quantize = not is_draft_builder(self)
+        if quantize:
+            if cam.req_idx is None:
+                raise ConfigError("economize's vLLM KIVI backend needs vLLM's per-request index "
+                                  "(CommonAttentionMetadata.req_idx, set by the V2 model runner)")
+            rows = self.kivi_req_idx.shape[0]
+            host = np.full(rows, -1, dtype=np.int32)
+            index = np.asarray(cam.req_idx[:cam.num_reqs], dtype=np.int64)
+            if index.size and (index.min() < 0 or index.max() >= rows):
+                raise ConfigError(f"vLLM request index {int(index.max())} outside KIVI's {rows} ring rows")
+            host[:index.size] = index
+            # stream-ordered behind the previous pass's kernels, without a host synchronization
+            source = torch.from_numpy(host)
+            if self.kivi_req_idx.is_cuda:
+                source = source.pin_memory()
+            self.kivi_req_idx.copy_(source, non_blocking=True)
         metadata.kivi_quantize = quantize
-        metadata.kivi_prefill = self.kivi_prefill[:rows]
-        metadata.kivi_any_prefill = bool(host.any())
-        metadata.kivi_keys = self.kivi_keys if self.decode_cudagraph_enabled else int(metadata.max_seq_len)
+        metadata.kivi_req_idx = self.kivi_req_idx
+        # vLLM plans graph capture (and a drafter's steps) with max_model_len, eager passes with the batch's longest
+        metadata.kivi_keys = int(cam.max_seq_len)
+        metadata.kivi_query_lens = (np.diff(cam.query_start_loc_cpu.numpy()) if cam.max_query_len > _TILE_MAP_QUERIES
+                                    else None)
+        metadata.kivi_tiles = {}
         return metadata
 
 
 class EconomizeKIVIImpl(TritonAttentionImpl):
-    """Triton attention over the dense part of KIVI's cells; quantization and the packed kernel on covered layers."""
+    """KIVI's cache update and attention over the compact pages and the per-request ring."""
 
-    # forwards the arguments of vLLM's TritonAttentionImpl constructor unchanged, whatever types they have
     # Any: forwarded unchanged to the vLLM base-class constructor, whose signature varies across vLLM versions.
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.kivi = SETTINGS.current()
-        self._dense = 2 * self.head_size
+        self.kivi = _settings()
+        if self.kivi.layers:
+            raise ConfigError("economize's vLLM KIVI backend quantizes every layer (one compact page size for the "
+                              f"whole KV cache), not layers {sorted(self.kivi.layers)}")
+        if self.alibi_slopes is not None:
+            raise ConfigError("economize's vLLM KIVI backend has no ALiBi")
+        if tuple(self.sliding_window) != (-1, -1):
+            raise ConfigError("economize's vLLM KIVI backend has no sliding-window attention")
+        if getattr(self, "chunk_lookback", None) not in (None, -1):
+            raise ConfigError("economize's vLLM KIVI backend has no chunked-lookback attention")
+        if getattr(self, "kv_sharing_target_layer_name", None) is not None:
+            raise ConfigError("economize's vLLM KIVI backend has no cross-layer KV sharing")
+        if str(getattr(self, "attn_type", "decoder")).lower() not in ("decoder", "attentiontype.decoder"):
+            raise ConfigError(f"economize's vLLM KIVI backend serves decoder self-attention only, not "
+                              f"{self.attn_type}")
+        self.kivi_ring: torch.Tensor | None = None
+        self.kivi_state: torch.Tensor | None = None
         self._layout: CellLayout | None = None
-        self._covered: bool | None = None
 
     def fused_rope_kvcache_supported(self) -> bool:
-        return False  # the cache write must go through do_kv_cache_update (it clears KIVI's flags)
+        return False  # the cache write is KIVI's own (forward_includes_kv_cache_update)
 
-    def _layer_layout(self, layer: object, kv_cache: torch.Tensor) -> CellLayout | None:
-        if self._covered is None:
-            self._covered = _covers(self.kivi, str(getattr(layer, "layer_name", "")))
-            if self._covered:
-                assert self.kivi is not None
-                self._layout = cell_layout(self.head_size, kv_cache.dtype, self.kivi)
-        return self._layout if self._covered else None
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        super().process_weights_after_loading(act_dtype)
+        self._allocate(act_dtype, torch.device("cuda", torch.cuda.current_device()))
 
-    def do_kv_cache_update(self, layer: AttentionLayer, key: torch.Tensor, value: torch.Tensor, kv_cache: torch.Tensor,
-                           slot_mapping: torch.Tensor) -> None:
-        super().do_kv_cache_update(layer, key, value, kv_cache[..., :self._dense], slot_mapping)
-        layout = self._layer_layout(layer, kv_cache)
-        if layout is not None and self.attn_type not in ("encoder", "encoder_only"):
-            from .kernels import clear_flags
-
-            clear_flags(kv_cache, slot_mapping[:key.shape[0]], layout)
-
-    def _packed_kernel_fits(self, metadata: TritonAttentionMetadata, output_scale: torch.Tensor | None) -> bool:
-        return (self.kivi is not None and self.kivi.fused and not metadata.kivi_any_prefill
-                and metadata.max_query_len <= MAX_FUSED_QUERIES and output_scale is None
-                and self.alibi_slopes is None and tuple(self.sliding_window) == (-1, -1)
-                and metadata.mm_prefix_range_tensor is None and metadata.rswa_window is None
-                and self.chunk_lookback in (None, -1) and metadata.causal is True)
+    def _allocate(self, dtype: torch.dtype, device: torch.device) -> None:
+        rows = self.kivi.max_num_seqs
+        if rows < 1:
+            raise ConfigError("economize's vLLM KIVI backend needs the engine's max_num_seqs")
+        self.kivi_ring = torch.zeros(rows, self.num_kv_heads, self.kivi.ring, 2, self.head_size, dtype=dtype,
+                                     device=device)
+        self.kivi_state = torch.zeros(rows, self.num_kv_heads, 2, dtype=torch.int32, device=device)
 
     def forward(self, layer: torch.nn.Module, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
                 kv_cache: torch.Tensor, attn_metadata: TritonAttentionMetadata | None, output: torch.Tensor,
                 output_scale: torch.Tensor | None = None,
                 output_block_scale: torch.Tensor | None = None) -> torch.Tensor:
-        dense = kv_cache[..., :self._dense]
-        if attn_metadata is None or not hasattr(attn_metadata, "kivi_quantize"):
-            return super().forward(layer, query, key, value, dense, attn_metadata, output, output_scale,
-                                   output_block_scale)
-        layout = self._layer_layout(layer, kv_cache)
-        if layout is None:
-            return super().forward(layer, query, key, value, dense, attn_metadata, output, output_scale,
-                                   output_block_scale)
-        from .kernels import paged_kivi_attention, quantize_committed
+        if attn_metadata is None:  # vLLM's profiling pass
+            return output.fill_(0)
+        if output_scale is not None or output_block_scale is not None:
+            raise ConfigError("economize's vLLM KIVI backend has no quantized attention output")
+        if (getattr(attn_metadata, "mm_prefix_range_tensor", None) is not None
+                or getattr(attn_metadata, "rswa_window", None) is not None or attn_metadata.causal is not True):
+            raise ConfigError("economize's vLLM KIVI backend serves causal attention without multimodal prefixes "
+                              "or restricted windows only")
+        if not hasattr(attn_metadata, "kivi_quantize"):
+            raise ConfigError("economize's vLLM KIVI backend got metadata of another builder")
+        from .kernels import kivi_attention, update_cache
 
-        assert self.kivi is not None
-        if attn_metadata.kivi_quantize:
-            quantize_committed(kv_cache, layout, self.kivi.residual_length, attn_metadata.block_table,
-                               attn_metadata.query_start_loc, attn_metadata.seq_lens, attn_metadata.kivi_prefill)
-        if not self._packed_kernel_fits(attn_metadata, output_scale):
-            return super().forward(layer, query, key, value, dense, attn_metadata, output, output_scale,
-                                   output_block_scale)
-        tokens = attn_metadata.num_actual_tokens
-        out = output.view(output.shape[0], self.num_heads, self.head_size)
-        paged_kivi_attention(
-            query[:tokens], kv_cache, layout, attn_metadata.block_table, attn_metadata.query_start_loc,
-            attn_metadata.seq_lens, attn_metadata.max_query_len, attn_metadata.kivi_keys, self.scale, out,
-            softcap=self.logits_soft_cap or None, sinks=self.sinks,
-        )
+        if self.kivi_ring is None or self.kivi_state is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise ConfigError("economize's vLLM KIVI ring was not allocated before CUDA graph capture")
+            self._allocate(query.dtype, query.device)
+        assert self.kivi_ring is not None and self.kivi_state is not None
+        if self._layout is None:
+            self._layout = cell_layout(self.head_size, kv_cache.dtype, self.kivi)
+        md = attn_metadata
+        n = md.num_actual_tokens
+        q = query[:n].view(n, self.num_heads, self.head_size)
+        k = key[:n].view(n, self.num_kv_heads, self.head_size)
+        v = value[:n].view(n, self.num_kv_heads, self.head_size)
+        update_cache(k, v, kv_cache, self._layout, self.kivi.residual_length, self.kivi_ring, self.kivi_state,
+                     md.kivi_req_idx, md.block_table, md.query_start_loc, md.seq_lens, md.kivi_quantize)
+        kivi_attention(q, k, v, kv_cache, self._layout, self.kivi_ring, self.kivi_state, md.kivi_req_idx,
+                       md.block_table, md.query_start_loc, md.seq_lens, md.max_query_len, md.kivi_keys, self.scale,
+                       out=output.view(output.shape[0], self.num_heads, self.head_size),
+                       query_lens=md.kivi_query_lens, softcap=self.logits_soft_cap or None, sinks=self.sinks,
+                       tile_cache=md.kivi_tiles)
         return output
 
 
 class EconomizeKIVIBackend(TritonAttentionBackend):
-    """vLLM's Triton attention backend over KIVI's quantized paged cache (registered as ``CUSTOM``)."""
+    """KIVI's compact paged cache and attention (registered as ``CUSTOM``)."""
 
     accept_output_buffer: ClassVar[bool] = True
+    forward_includes_kv_cache_update: ClassVar[bool] = True
 
     @staticmethod
     def get_name() -> str:

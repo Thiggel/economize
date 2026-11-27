@@ -39,6 +39,8 @@ RUN = os.environ.get("ECONOMIZE_VLLM_TEST_RUN")
 # a jump run with adaptation="frozen" (its jump path is the quantized target's own layers)
 FROZEN_RUN = os.environ.get("ECONOMIZE_VLLM_TEST_FROZEN_RUN")
 DRIVER = Path(__file__).with_name("vllm_serving_driver.py")
+#: Agreed prefix of speculative decoding on KIVI's backend against plain KIVI decoding (see test_kivi_self_drafter).
+AGREE_KIVI_SPEC = 0.3
 
 
 def _cached(model: str) -> bool:
@@ -338,13 +340,25 @@ def test_streaming_kv_fp8(workdir: Path) -> None:
     assert max(abs(a - b) for a, b in zip(result["first_logprob"], result["hf_first_logprob"], strict=True)) < 0.6
 
 
+def _refused(workdir: Path, recipe: str, match: str) -> None:
+    """The driver's ``serving.to_vllm`` refuses ``recipe`` with a message containing ``match``."""
+    env = subprocess_env()
+    env.setdefault("HF_HUB_OFFLINE", "1")
+    done = subprocess.run(
+        [sys.executable, str(DRIVER), recipe, str(workdir / f"{recipe}.refused.json"), "--model", MODEL,
+         "--workdir", str(workdir)], capture_output=True, text=True, timeout=900, env=env)
+    assert done.returncode != 0, f"{recipe} was served"
+    assert "UnsupportedBackendError" in done.stderr and match in done.stderr, done.stderr[-4000:]
+
+
 @pytest.fixture(scope="module")
 def kivi(workdir: Path, plain: dict[str, Any]) -> dict[str, Any]:
     """KIVI (4 bits, groups of 16, a residual of 32) on economize's CUSTOM backend against economize's HF runtime.
 
-    The engine runs with CUDA graphs, so decoding replays the backend's captured quantization and attention.
+    vLLM's pages hold only the packed cells; the engine runs with CUDA graphs, so decoding replays the backend's
+    captured quantization and attention.
     """
-    result = _decode(workdir, "kivi", "--hf")
+    result = _decode(workdir, "kivi", "--hf", "--kv-pages")
     assert result["plan"]["engine"]["attention_backend"] == "CUSTOM"
     assert result["plan"]["techniques"] == {"kivi": "plugin"}
     _near_ties(result["hf_ids"], result["ids"], result["top"], 0.01)
@@ -352,36 +366,72 @@ def kivi(workdir: Path, plain: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-@pytest.mark.parametrize("recipe", ["kivi_2bit", "kivi_layers"])
-def test_kivi_variants(workdir: Path, kivi: dict[str, Any], recipe: str) -> None:
-    result = _decode(workdir, recipe, "--hf")
+def test_kivi_page_bytes(workdir: Path, kivi: dict[str, Any]) -> None:
+    """Every layer's cache holds KIVI's compact cell per token and KV head, so vLLM fits more tokens than in a
+    float32 cache of the same memory."""
+    import transformers
+
+    from economize.backends.vllm.kivi.layout import KIVISettings, cell_layout
+
+    config = transformers.AutoConfig.from_pretrained(MODEL)
+    head = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    kv_heads, layers = config.num_key_value_heads, config.num_hidden_layers
+    cell = cell_layout(head, torch.float32, KIVISettings(4, 16, 32))
+    dense = _decode(workdir, "plain", "--kv-pages")["kv_pages"]
+    pages = kivi["kv_pages"]
+    for name, report, size in (("plain", dense, cell.dense_size), ("kivi", pages, cell.size)):
+        assert len(report["layers"]) == layers, f"{name}: {len(report['layers'])} cache tensors"
+        tokens = report["num_gpu_blocks"] * report["block_size"]
+        for layer, _, nbytes in report["layers"]:
+            assert nbytes == tokens * kv_heads * size, f"{name} {layer}: {nbytes} bytes for {tokens} tokens"
+    assert cell.dense_size == 4 * cell.size  # 512 bytes of float32 K/V against 128 of 4-bit codes and scales
+    gain = (pages["num_gpu_blocks"] * pages["block_size"]) / (dense["num_gpu_blocks"] * dense["block_size"])
+    assert gain > 3.5, f"KIVI fits {gain:.2f}x the tokens of the float32 cache"
+
+
+def test_kivi_2bit(workdir: Path, kivi: dict[str, Any]) -> None:
+    result = _decode(workdir, "kivi_2bit", "--hf")
     _near_ties(result["hf_ids"], result["ids"], result["top"], 0.01)
     assert result["ids"] != kivi["ids"]
 
 
 @pytest.mark.parametrize("eager", [False, True], ids=["graphs", "eager"])
 def test_kivi_fused_matches_hf(workdir: Path, kivi: dict[str, Any], eager: bool) -> None:
-    """The paged KIVI kernel over the packed codes, against economize's HF ``kivi_fused`` runtime."""
+    """``kivi_fused`` (the same packed backend) against economize's HF ``kivi_fused`` runtime and vLLM's ``kivi``."""
     result = _decode(workdir, "kivi_fused", "--hf", *(["--eager"] if eager else []))
     assert result["plan"]["techniques"] == {"kivi_fused": "plugin"}
     _near_ties(result["hf_ids"], result["ids"], result["top"], 0.01)
-    # the fused kernel reads the same numbers as the dense path of kivi
     _near_ties(result["ids"], kivi["ids"], kivi["top"], 0.01)
 
 
-@pytest.mark.parametrize("recipe", ["kivi_eagle3", "kivi_fused_eagle3", "kivi_fused_early_exit"])
-def test_kivi_drafter_is_lossless(workdir: Path, kivi: dict[str, Any], recipe: str) -> None:
-    """Only committed tokens are quantized, so verification sees plain KIVI decoding's cache at every position."""
+@pytest.mark.parametrize(("recipe", "match"), [
+    ("kivi_layers", "quantizes every layer"),
+    ("kivi_eagle3", "are not served together on vLLM"),
+    ("kivi_fused_eagle3", "are not served together on vLLM"),
+])
+def test_kivi_refusals(workdir: Path, recipe: str, match: str) -> None:
+    _refused(workdir, recipe, match)
+
+
+@pytest.mark.parametrize("recipe", ["kivi_early_exit_top", "kivi_layer_skip", "kivi_fused_layer_skip"])
+def test_kivi_self_drafter(workdir: Path, kivi: dict[str, Any], recipe: str) -> None:
+    """A self-drafter on KIVI's backend: draft passes write only the ring, and verification is exact for the cache
+    it reads. The drafters are close to the full model, so most verification passes commit several tokens and move
+    the frontiers by more than one position (Qwen2.5-0.5B: 335 to 370 accepted tokens over 148 to 184 passes, every
+    prompt equal to plain KIVI decoding). The tokens follow plain KIVI decoding's until the two quantize a token at
+    different steps and a near tie flips, hence the agreement bound."""
     result = _decode(workdir, recipe)
     assert result["plan"]["speculative"] is not None
-    _lossless(result, kivi)
-    assert result["spec"].get("spec_decode_num_drafts"), "vLLM did not speculate"
+    spec = result["spec"]
+    assert spec.get("spec_decode_num_drafts"), "vLLM did not speculate"
+    assert spec["spec_decode_num_accepted_tokens"] > spec["spec_decode_num_drafts"], "too few multi-token commits"
+    assert _agreement(result["ids"], kivi["ids"]) > AGREE_KIVI_SPEC
 
 
 @pytest.mark.skipif(RUN is None, reason="set ECONOMIZE_VLLM_TEST_RUN to a trained jump run of the target")
 def test_kivi_jump(workdir: Path, kivi: dict[str, Any]) -> None:
     result = _decode(workdir, "kivi_fused_jump", "--run", str(RUN), "--k", "7")
-    _lossless(result, kivi)
+    assert _agreement(result["ids"], kivi["ids"]) > AGREE_KIVI_SPEC
     spec = result["spec"]
     assert spec["spec_decode_num_accepted_tokens"] > spec["spec_decode_num_drafts"]
 

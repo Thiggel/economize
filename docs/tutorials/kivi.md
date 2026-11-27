@@ -100,8 +100,12 @@ print(economize.incompatibility("kivi", "kv_evict"))
 
 ## Serving
 
-vLLM runs KIVI through a custom attention backend that quantizes the cache pages in place. The pages keep their
-dense layout, so the served model reproduces KIVI's numerics but saves no KV memory:
+vLLM runs KIVI through economize's custom attention backend. Its pages hold only the packed codes of every token
+with their scales and zero points, so vLLM sizes its KV cache from the compact cell and fits about `16 / bits` times
+as many tokens as in a 16-bit cache. The `residual_length` newest tokens stay in full precision in a small
+per-request buffer outside the pages, and attention dequantizes the codes as it reads them. Speculative decoding
+works with drafters that reuse the target's own layers (early exit, layer skip); the backend refuses a layer subset,
+sliding-window layers and drafters with attention layers of their own, such as EAGLE-3:
 
 ```python
 print(economize.backend_support("kivi")["vllm"])

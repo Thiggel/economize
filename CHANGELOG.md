@@ -18,6 +18,18 @@
   sdpa, eager or economize, and with techniques that copy layers; KIVI refuses eviction, Quest and layer copies.
 - New hook `Technique.copies_layers_for(config)`: True when a technique runs trainable copies of decoder layers
   (jump, dmtd and early_exit with `adaptation="full"`), which the cache-owning KV techniques refuse.
+- vLLM `kivi` and `kivi_fused` store KIVI's cache for real. vLLM's pages now hold only the packed cell of each
+  token and KV head (codes, value scales and zero points, and a share of the key group's per-channel scales and zero
+  points), so vLLM sizes its KV cache from it and fits about `16 / bits` times the tokens of a 16-bit cache (4x a
+  float32 cache at 4 bits, checked against `num_gpu_blocks` on Qwen2.5-0.5B). The full-precision residual lives in a
+  per-request ring outside the pages, and both techniques attend with one paged kernel that dequantizes the codes in
+  registers. Previously every cell kept the dense K/V beside the codes and `kivi` attended over fake-quantized dense
+  entries, which saved no memory.
+- vLLM KIVI refuses, with the reason, what this storage cannot serve: `layers=(...)` subsets, drafters with attention
+  layers or proposers of their own (EAGLE-3, Medusa, draft models, n-gram lookup; EAGLE-3 was served before),
+  sliding-window layers and head sizes that are not a power of two of at least 16. Self-drafters (early exit, layer
+  skip, FREE) are served; a verification pass moves the frontiers once per pass, so their tokens can differ from
+  plain KIVI decoding at near ties. Chunked prefill is now off with KIVI, and the page size is `lcm(16, group_size)`.
 
 ### Removed
 

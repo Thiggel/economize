@@ -236,7 +236,7 @@ def test_the_kv_caches_have_no_simulated_storage(config: type, storage: str) -> 
 
 
 def test_serving_backends_report_dense_and_missing_paths() -> None:
-    assert _status("kivi", "vllm") is SupportStatus.SIMULATED
+    assert _status("kivi", "vllm") is SupportStatus.REAL  # packed pages, full-precision residual in a ring
     assert _status("prune", "vllm") is SupportStatus.UNSUPPORTED  # no 2:4 GEMM in the engine
     assert _status(PruneConfig(semi_structured=False), "vllm") is SupportStatus.SIMULATED  # served dense
     assert _status("jump", "vllm") is SupportStatus.REAL

@@ -96,8 +96,9 @@ print(incompatibility(FusedKIVIConfig(), QuestConfig()))
 
 ## Serving
 
-vLLM serves `kivi_fused` through economize's custom attention backend. Its paged kernel reads the packed codes in
-decoding and verification batches. As in `transformers`, the cache keeps the dense pages beside the codes:
+vLLM serves `kivi_fused` exactly like `kivi`, through economize's custom attention backend: the pages hold only
+the packed codes, scales and zero points, the newest tokens live in full precision outside the pages, and the paged
+kernel dequantizes the codes in registers on every pass (see the `kivi` tutorial for what it refuses):
 
 ```python
 print(economize.backend_support("kivi_fused")["vllm"].detail)
