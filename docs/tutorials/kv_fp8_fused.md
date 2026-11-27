@@ -81,7 +81,9 @@ base.set_attn_implementation("economize")
 
 `kv_fp8_fused` is a KV quantizer, so it refuses `kivi` and `kivi_fused`. It composes with Quest, MInference, weight
 quantization and every drafter. The eviction techniques (`kv_evict`, `kv_evict_fused`, `duo_attention`) store the
-covered layers in buffers of their own, so they are refused as well:
+covered layers in buffers of their own, while the fused kernel reads the fp8 pages that `kv_fp8_fused` owns, so they
+are refused as well. Eviction over an fp8 cache works with the unfused `kv_fp8`, whose entry codes the eviction
+buffers hold:
 
 ```python
 from economize.core.compatibility import incompatibility

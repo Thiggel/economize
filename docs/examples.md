@@ -554,11 +554,16 @@ for config in configs:
     model.detach()
 ```
 
-A KV technique composes with a drafter. Two techniques that quantize the same entries are refused:
+A KV technique composes with a drafter. Eviction keeps fp8 codes when it wraps `kv_fp8`, so the two combine; two
+techniques that quantize the same entries are refused, and so is eviction next to KIVI, whose keys are quantized
+per channel over groups of tokens and have no code per entry:
 
 ```python
 model = economize.apply(base_sdpa, FP8KVConfig(), eagle3)
 model.decode(ids[0], 32)
+model.detach()
+model = economize.apply(base_sdpa, KVEvictConfig(method="streaming", sinks=4, recent=256), FP8KVConfig(scale="token"))
+model.techniques["kv_evict"].cost_summary(model.decode(ids[0], 32))["kv_compression"]
 model.detach()
 try:
     economize.apply(base_sdpa, KIVIConfig(bits=2), FP8KVConfig())

@@ -109,21 +109,25 @@ skips the tiles of the cache that the streaming heads no longer see.
 
 ## Combining with other techniques
 
-A model has at most one eviction technique, so DuoAttention refuses `kv_evict` and `kv_evict_fused`. The streaming
-heads' buffers take the place of the cache that the KV quantizers (`kivi`, `kivi_fused`, `kv_fp8`, `kv_fp8_fused`)
-store, Quest and the sparse drafts of MagicDec and TriForce read entries by their position in the full cache, and the
-trainable layer copies of `dmtd` write the cache past the layers that DuoAttention hooks, so all of these are refused.
-DuoAttention composes with MInference and with speculative decoding:
+A model has at most one eviction technique, so DuoAttention refuses `kv_evict` and `kv_evict_fused`. Over `kv_fp8`
+the retrieval heads stay in the fp8 cache and the streaming heads' sinks and ring hold the same fp8 codes (fp8 bytes
+plus, under `scale="token"`, each entry's fp32 scale), so both kinds of heads read back what `kv_fp8` alone would give.
+The other KV quantizers keep buffers that cannot be split entry by entry: KIVI quantizes keys per channel over groups
+of tokens, and `kivi_fused` and `kv_fp8_fused` hand their own buffers to their kernels. They are refused, as are
+Quest and the sparse drafts of MagicDec and TriForce, which read entries by their position in the full cache, and the
+trainable layer copies of `dmtd`, which write the cache past the layers that DuoAttention hooks. DuoAttention composes
+with `kv_fp8`, MInference and speculative decoding:
 
 ```python
 from economize.core.compatibility import incompatibility
 from economize.techniques.kv_evict import KVEvictConfig
-from economize.techniques.kv_quant import KIVIConfig
+from economize.techniques.kv_quant import FP8KVConfig, KIVIConfig
 from economize.techniques.minference import MInferenceConfig
 
 print(incompatibility(config, KIVIConfig(bits=4)))
 print(incompatibility(config, KVEvictConfig(method="streaming")))
-print(economize.compatible(config, MInferenceConfig()))   # True
+print(economize.compatible(config, FP8KVConfig(scale="token")))   # True
+print(economize.compatible(config, MInferenceConfig()))           # True
 ```
 
 ## Serving

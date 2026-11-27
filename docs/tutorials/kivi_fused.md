@@ -82,8 +82,9 @@ base.set_attn_implementation("economize")
 ## Combining with other techniques
 
 `kivi_fused` composes with MInference and with every drafter. It refuses the other KV quantizers, the eviction
-techniques (`kv_evict`, `kv_evict_fused`, `duo_attention`) and `quest`, and
-`economize.core.compatibility.incompatibility` gives the reason:
+techniques (`kv_evict`, `kv_evict_fused`, `duo_attention`) and `quest`. Like `kivi` it quantizes keys per channel over
+groups of tokens, so no single entry has a code that an eviction buffer could hold, and its kernel reads its own
+packed buffers. `economize.core.compatibility.incompatibility` gives the reason:
 
 ```python
 from economize.core.compatibility import incompatibility

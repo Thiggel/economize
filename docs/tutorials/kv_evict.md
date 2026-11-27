@@ -29,7 +29,7 @@ caches. These pools decode without CUDA graphs.
 Positions are never reassigned, so both storages produce the tokens of a dense cache that masks the evicted entries
 (`tests/techniques/test_kv_evict.py` and `tests/techniques/test_kv_evict_compact.py` compare them with such a
 reference for plain decoding, drafting, trees, batching and chunked prefill). Eviction needs the cache layers for
-itself, so it is refused next to a KV quantizer or Quest, under an attention implementation other than `sdpa`,
+itself, so it is refused next to KIVI, the fused KV quantizers or Quest, under an attention implementation other than `sdpa`,
 `eager` and economize's kernel, when layers share or copy their KV, and on the draft path of `draft_with`, whose
 verifying model reads every entry. The byte accounting counts the stored entries.
 [Compacted eviction](kv_evict_fused.md) runs the prompt-time policies on economize's attention kernel.
@@ -103,17 +103,23 @@ ends, so the draft steps after the prompt already see only the sinks and the win
 
 ## Combining with other techniques
 
-A model has at most one eviction technique, so `kv_evict` refuses `kv_evict_fused` and DuoAttention. KV quantizers
-and Quest work on the cache layers that eviction stores itself, so they are refused as well. `kv_evict` composes with
-MInference and with speculative decoding:
+A model has at most one eviction technique, so `kv_evict` refuses `kv_evict_fused` and DuoAttention. Over `kv_fp8`
+the ring or the pools store the fp8 cache's codes: each entry's fp8 bytes followed, under `scale="token"`, by the
+four bytes of its fp32 scale (an entry codec that `kv_fp8` provides). Attention reads them decoded exactly as `kv_fp8`
+alone would, the kept entries take the fp8 size, and the reported bytes count them at that size. The combination
+decodes eagerly, without CUDA graphs. KIVI quantizes keys per channel over groups of tokens, so no single entry has a
+code of its own that the ring could move or a pool could keep, and `kivi_fused` and `kv_fp8_fused` hand their own
+buffers to their kernels: these three are refused, and Quest too, since it reads pages by position in the full cache.
+`kv_evict` composes with `kv_fp8`, MInference and speculative decoding:
 
 ```python
 from economize.core.compatibility import incompatibility
-from economize.techniques.kv_quant import KIVIConfig
+from economize.techniques.kv_quant import FP8KVConfig, KIVIConfig
 from economize.techniques.minference import MInferenceConfig
 
 print(incompatibility(KVEvictConfig(method="snapkv"), KIVIConfig(bits=4)))
-print(economize.compatible(KVEvictConfig(method="snapkv"), MInferenceConfig()))   # True
+print(economize.compatible(KVEvictConfig(method="snapkv"), FP8KVConfig(scale="token")))   # True
+print(economize.compatible(KVEvictConfig(method="snapkv"), MInferenceConfig()))           # True
 ```
 
 ## Serving

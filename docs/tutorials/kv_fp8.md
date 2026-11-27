@@ -86,15 +86,18 @@ model = economize.load(base, "kv_fp8_tensor")
 
 ## Combining with other techniques
 
-`kv_fp8` is the model's one KV quantizer, so it refuses `kivi`. The eviction techniques (`kv_evict`,
-`kv_evict_fused`, DuoAttention) store the covered layers in buffers of their own and are refused too. It composes with
-Quest, MInference, weight quantization and every drafter:
+`kv_fp8` is the model's one KV quantizer, so it refuses `kivi`. It composes with the eviction techniques
+(`kv_evict`, `kv_evict_fused`, DuoAttention), Quest, MInference, weight quantization and every drafter. The eviction
+techniques store the layers they cover in buffers of their own, and over `kv_fp8` those buffers hold each entry's fp8
+bytes followed, under `scale="token"`, by the four bytes of its fp32 scale. `kv_fp8` hands them this format as an
+entry codec, so an entry reads back exactly as it does from the fp8 cache alone and the kept entries take the fp8
+size (`D` or `D + 4` bytes per key instead of `2D` in bfloat16). The combination decodes eagerly, without CUDA graphs:
 
 ```python
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.quant import QuantConfig
 
-print(economize.compatible(FP8KVConfig(), KVEvictConfig(method="streaming")))   # False
+print(economize.compatible(FP8KVConfig(), KVEvictConfig(method="streaming")))   # True
 print(economize.compatible(FP8KVConfig(), QuantConfig(format="int8")))          # True
 ```
 
