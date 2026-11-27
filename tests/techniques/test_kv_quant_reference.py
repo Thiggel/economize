@@ -25,8 +25,8 @@ from transformers import DynamicCache
 import economize
 from economize.runtime import phase
 from economize.techniques.kv_quant import KIVIConfig
-from kv_reference import use_reference_kivi
 from helpers import VOCAB, make_tiny_model
+from kv_reference import use_reference_kivi
 
 PREFIX, TOTAL = 12, 44
 

@@ -58,8 +58,9 @@ class DraftWithTechnique(Technique):
     skipping the layers of a held technique's :meth:`~economize.core.Technique.draft_policy`) and reads the logits
     with the model's own norm and head. The draft path writes its K/V into the shared cache at the drafted positions,
     which the next exact pass overwrites, so the verifier attends to exact entries only. A held KV-cache technique
-    wraps the generation's cache as a :attr:`~economize.techniques._kv.CacheWrapper.draft_only` wrapper: it masks
-    what the draft path reads and leaves the exact passes the full cache.
+    (one that declares :attr:`~economize.core.Technique.draft_copies`; no built-in one does) wraps the generation's
+    cache as a :attr:`~economize.techniques._kv.CacheWrapper.draft_only` wrapper: it changes what the draft path
+    reads and leaves the exact passes the full cache.
     """
 
     name = DraftWithConfig.technique

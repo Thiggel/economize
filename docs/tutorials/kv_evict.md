@@ -12,23 +12,27 @@ prompt entry, the scores are pooled over neighbouring slots, and the `heavy` bes
 together with the window. PyramidKV [@cai2024pyramidkv] makes the same selection with a budget that shrinks linearly
 from the bottom layer to the top, at the same total. Every policy is lossy and trains nothing.
 
-StreamingLLM frees the evicted entries. With the default `storage="compact"` the covered layers keep their K/V in
-buffers of `sinks + recent + headroom + 1` slots instead of the dense cache: the sinks, a ring of recent entries
-that wraps in place, and one slot that absorbs the writes of padding. The `headroom` (default 256) holds the
-uncommitted entries of a pass, so a verify pass of a drafter, a tree or a prompt chunk must fit into it, and the
-whole prompt must fit into `recent + headroom` when it is fed in chunks; a pass that would overwrite entries it
-still attends to raises a `ConfigError` that names the headroom. Positions are not reassigned, so the output equals
-the masked storage token for token (`tests/techniques/test_kv_evict_compact.py` checks greedy tokens and byte counts
-for plain decoding, drafting, trees, batching and chunked prefill, and CUDA graphs reuse the buffers).
+Every policy frees the evicted entries. StreamingLLM keeps the covered layers' K/V in buffers of
+`sinks + recent + headroom + 1` slots instead of the dense cache: the sinks, a ring of recent entries that wraps in
+place, and one slot that absorbs the writes of padding. The `headroom` (default 256) holds the uncommitted entries of
+a pass, so a verify pass of a drafter, a tree or a prompt chunk must fit into it, and the whole prompt must fit into
+`recent + headroom` when it is fed in chunks; a pass that would overwrite entries it still attends to raises a
+`ConfigError` that names the headroom. These buffers are CUDA-graph safe.
 
-The score-based methods keep every entry and simulate eviction with a keep mask per layer and KV head, which is
-intersected with the attention mask of every layer, in exact passes and draft steps alike. `storage="masked"` asks
-for the same reference for StreamingLLM. Compact storage also falls back to it when the recipe holds another KV
-technique (a KV quantizer, which stores the dense buffers), when the attention implementation is not `sdpa` or
-`eager`, or when layers share or copy their KV; an explicit `storage="compact"` is then refused. The byte accounting
-counts the entries that stay visible, as a cache that frees the evicted slots would hold them.
-[Compacted eviction](kv_evict_fused.md) copies the kept prompt entries into compact buffers, so that the attention of a
-decoding step reads only them.
+The score-based policies keep different entries in every KV head, so each covered layer stores a pool per KV head
+that holds only the kept entries and the new ones, together with the position of every pool column. The pool is
+compacted when a pass does not fit, and reallocated to the kept entries when an eviction leaves most of it empty
+(SnapKV after the prompt). The policies' keep masks and scores stay per position, five bytes per position and KV
+head, and the pools come in blocks of 64 columns with an eight-byte position per column, so the saving shows on long
+caches. These pools decode without CUDA graphs.
+
+Positions are never reassigned, so both storages produce the tokens of a dense cache that masks the evicted entries
+(`tests/techniques/test_kv_evict.py` and `tests/techniques/test_kv_evict_compact.py` compare them with such a
+reference for plain decoding, drafting, trees, batching and chunked prefill). Eviction needs the cache layers for
+itself, so it is refused next to a KV quantizer or Quest, under an attention implementation other than `sdpa`,
+`eager` and economize's kernel, when layers share or copy their KV, and on the draft path of `draft_with`, whose
+verifying model reads every entry. The byte accounting counts the stored entries.
+[Compacted eviction](kv_evict_fused.md) runs the prompt-time policies on economize's attention kernel.
 
 ## Setup
 
@@ -74,10 +78,9 @@ for name, config in configs.items():
     model.detach()
 ```
 
-`kv_bytes` models the cache kept at the last exact pass and `kv_compression` its ratio to the full cache. The masked
-storage keeps every entry in memory, so its measured `kv_bytes_allocated_batch` stays at the dense size; the compact
-storage really holds only the kept entries. The agreement
-is the fraction of the 64 tokens that equal the plain model's.
+`kv_bytes` models the cache kept at the last exact pass and `kv_compression` its ratio to the full cache;
+`kv_bytes_allocated_batch` measures the bytes the cache really held. The agreement is the fraction of the 64 tokens
+that equal the plain model's.
 
 StreamingLLM and H2O evict before every exact pass, so their cache stays at the budget plus the tokens of one cycle.
 SnapKV, PyramidKV and `h2o_prefill` compress the prompt once and keep every generated entry, so their cache grows by
@@ -100,22 +103,18 @@ ends, so the draft steps after the prompt already see only the sinks and the win
 
 ## Combining with other techniques
 
-A model has at most one eviction technique, so `kv_evict` refuses `kv_evict_fused` and DuoAttention. It composes
-with a KV quantizer, which then stores only the kept entries in fewer bits, with Quest, with MInference and with
-speculative decoding:
+A model has at most one eviction technique, so `kv_evict` refuses `kv_evict_fused` and DuoAttention. KV quantizers
+and Quest work on the cache layers that eviction stores itself, so they are refused as well. `kv_evict` composes with
+MInference and with speculative decoding:
 
 ```python
+from economize.core.compatibility import incompatibility
 from economize.techniques.kv_quant import KIVIConfig
+from economize.techniques.minference import MInferenceConfig
 
-model = economize.apply(base, KVEvictConfig(method="snapkv", heavy=budget - 32), KIVIConfig(bits=4))
-result = model.decode(prompt[0], 64)
-for name in ("kv_evict", "kivi"):
-    print(name, model.techniques[name].cost_summary(result)["kv_compression"])
-model.detach()
+print(incompatibility(KVEvictConfig(method="snapkv"), KIVIConfig(bits=4)))
+print(economize.compatible(KVEvictConfig(method="snapkv"), MInferenceConfig()))   # True
 ```
-
-Each technique counts its own saving against the full cache, so the combined cache is smaller than the full one by
-about the product of the two compressions.
 
 ## Serving
 

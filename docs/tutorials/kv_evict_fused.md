@@ -4,17 +4,16 @@
 
 `kv_evict_fused` runs the prompt-time eviction policies of [`kv_evict`](kv_evict.md), SnapKV [@li2024snapkv],
 PyramidKV [@cai2024pyramidkv] and the prompt-time form of H2O [@zhang2023h2o], and changes how attention reads the
-result. `kv_evict` masks the evicted entries, so a decoding step still visits every block of the prompt that holds a
-kept entry. These three policies select once, right after the prompt pass, and never change the selection, so
-`kv_evict_fused` copies the kept prompt entries of every layer, row and KV head into compact buffers at that point.
-economize's attention kernel then attends over the compact prompt entries and the generated entries, and a decoding
-step reads `kept + generated` entries per head instead of the whole cache.
+result. These three policies select once, right after the prompt pass, and never change the selection. Every covered
+layer stores its K/V in a pool per row and KV head that holds only the kept prompt entries and the generated ones,
+and the pool is reallocated to that size at the end of the prompt pass, so the evicted entries free their memory.
+economize's attention kernel attends over the pool under a per-head mask, and a decoding step reads
+`kept + generated` entries per head instead of the whole cache.
 
-The selection, the keep mask and the byte accounting are those of `kv_evict` with the same fields, so the greedy
-tokens equal those of `kv_evict` up to the summation order of the softmax. The dense buffers stay allocated, because
-the prompt pass and every fallback to `sdpa` read them. The technique therefore speeds up decoding attention and does
-not lower the memory the process holds. Prefer it on a CUDA GPU with long prompts and a prompt-time policy. Prefer
-`kv_evict` for StreamingLLM and the decoding-time form of H2O, on other devices, and together with a KV quantizer.
+The selection, the keep mask, the storage and the byte accounting are those of `kv_evict` with the same fields, so
+the greedy tokens equal those of `kv_evict` up to the summation order of the softmax. The pools decode eagerly,
+without CUDA graphs. Prefer the technique on a CUDA GPU with long prompts and a prompt-time policy, and `kv_evict`
+for StreamingLLM, the decoding-time form of H2O and other attention implementations.
 
 ## Setup
 
@@ -65,8 +64,8 @@ print(economize.attention.usage_summary())                  # which attention pa
 model.detach()
 ```
 
-On a GPU the decoding steps run on the kernel path over the compact entries. On a CPU every call falls back to
-`sdpa` over the masked dense cache, so the tokens and the byte counts equal those of `kv_evict`.
+On a GPU the decoding steps run on the kernel path over the pools. On a CPU the kernel falls back to `sdpa` over the
+same pools, so the tokens and the byte counts equal those of `kv_evict`.
 
 Methods that keep evicting while decoding are refused when the configuration is built, and the technique checks the
 attention implementation when it is applied:
@@ -87,10 +86,11 @@ base.set_attn_implementation("economize")
 
 ## Combining with other techniques
 
-`kv_evict_fused` is the model's eviction technique, so it refuses `kv_evict` and DuoAttention. A KV quantizer rewrites
-the dense prompt entries after the compact copies are made, so `kivi`, `kivi_fused`, `kv_fp8` and `kv_fp8_fused` are
-refused, and `kv_evict` is the variant to pair with them. Quest attaches its page summaries to the same key tensor and
-is refused too. MInference changes only the prefill and composes:
+`kv_evict_fused` is the model's eviction technique, so it refuses `kv_evict` and DuoAttention. The pools take the
+covered layers out of the inner cache, which a KV quantizer would store in its own buffers, so `kivi`, `kivi_fused`,
+`kv_fp8` and `kv_fp8_fused` are refused. Quest reads its pages by position in the full cache and is refused too, as
+are the trainable layer copies of `dmtd` and of `jump` and `early_exit` with `adaptation="full"`, which write the
+cache past the layers the pools hook. MInference changes only the prefill and composes:
 
 ```python
 from economize.core.compatibility import incompatibility

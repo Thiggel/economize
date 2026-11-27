@@ -71,7 +71,8 @@ def _logits(model: economize.EfficientModel, name: str, seq: torch.Tensor, slots
     runner = model.runner
     cache = model.techniques[name].wrap_cache(runner.new_cache(slots))
     with phase("prefill"):
-        out = [runner.logits(runner.forward(seq[:, :8], runner.context(cache, torch.arange(8)[None], trusted=True)).final)[0]]
+        context = runner.context(cache, torch.arange(8)[None], trusted=True)
+        out = [runner.logits(runner.forward(seq[:, :8], context).final)[0]]
     for t in range(8, seq.shape[1]):
         with phase("decode"):
             ctx = runner.context(cache, torch.tensor([[t]]), trusted=True)

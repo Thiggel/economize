@@ -15,13 +15,13 @@ economize ships twelve lossy techniques that act while the model decodes. Six ch
 | `kivi_fused` | as `kivi`, read by an attention kernel that dequantizes the 2/4/8-bit codes in registers | the same values as `kivi` (bit for bit), attention reads packed codes plus fp16 scales instead of dense K/V; needs `attn_implementation="economize"` | nothing |
 | `kv_fp8` | the `fp8` cache dtype of vLLM and TensorRT-LLM; formats from @micikevicius2022fp8 | every K/V entry stored as an 8-bit float | nothing |
 | `kv_fp8_fused` | as `kv_fp8` (`scale="none"`), read by an attention kernel that decodes fp8 in registers | the same bytes as `kv_fp8`, handed to attention without the upcast copy; needs `attn_implementation="economize"` | nothing |
-| `kv_evict`, `method="streaming"` | StreamingLLM [@xiao2024streamingllm] | attention sinks plus a recent window, by default in buffers of `sinks + recent + headroom + 1` slots that free the evicted entries (`storage="masked"` keeps them, simulated) | nothing |
-| `kv_evict`, `method="h2o"` | H2O [@zhang2023h2o] | a recent window plus the heavy hitters of accumulated attention | nothing |
+| `kv_evict`, `method="streaming"` | StreamingLLM [@xiao2024streamingllm] | attention sinks plus a recent window, in buffers of `sinks + recent + headroom + 1` slots that free the evicted entries | nothing |
+| `kv_evict`, `method="h2o"` | H2O [@zhang2023h2o] | a recent window plus the heavy hitters of accumulated attention, in per-KV-head pools of the kept entries | nothing |
 | `kv_evict`, `method="h2o_prefill"` | H2O as KVCache-Factory runs it (`H2OKVCluster`) | the heavy hitters of the prompt attention plus the last prompt entries, chosen once at prefill | nothing |
 | `kv_evict`, `method="snapkv"` | SnapKV [@li2024snapkv] | compresses the prompt once from an observation window | nothing |
 | `kv_evict`, `method="pyramidkv"` | PyramidKV [@cai2024pyramidkv] | SnapKV's selection with a prompt budget that shrinks linearly from the bottom layer to the top (`beta`), the same total as SnapKV | nothing |
-| `kv_evict_fused` (`snapkv`, `h2o_prefill`, `pyramidkv`) | as `kv_evict` with a method that selects once, read by an attention kernel over a compacted cache | the same selection as `kv_evict`; after the prompt pass the kept prompt entries of every layer are copied into compact per-KV-head buffers, and decode attention reads them plus the dense entries after the prompt, so its cost follows the budget instead of the prompt length; needs `attn_implementation="economize"` | nothing |
-| `duo_attention` | DuoAttention [@xiao2025duoattention] | retrieval heads keep the whole cache, streaming heads keep `sinks` first and `recent` last entries, from a trained per-KV-head pattern | `duo_attention_gates` (gate training, `train_pattern`), or a pattern of the reference |
+| `kv_evict_fused` (`snapkv`, `h2o_prefill`, `pyramidkv`) | as `kv_evict` with a method that selects once, decoded by economize's attention kernel | the selection and the per-KV-head pools of `kv_evict`, which after the prompt pass hold only the kept prompt entries and the generated ones, so decode attention and memory follow the budget instead of the prompt length; needs `attn_implementation="economize"` | nothing |
+| `duo_attention` | DuoAttention [@xiao2025duoattention] | retrieval heads keep the whole cache, streaming heads keep `sinks` first and `recent` last entries (stored apart, so their evicted entries free their memory), from a trained per-KV-head pattern | `duo_attention_gates` (gate training, `train_pattern`), or a pattern of the reference |
 | `quest` | Quest [@tang2024quest] | every decoding query reads only the `token_budget / page_size - 1` cache pages whose channel-wise key bounds promise the largest scores, plus its own page; the cache keeps every entry; needs `attn_implementation="economize"` | nothing |
 | `minference` | MInference 1.0 [@jiang2024minference] | a long prompt attends, in every head of a covered layer, over an A-shape, vertical-slash or block-sparse pattern whose indices are estimated from the prompt itself; decoding and the cache are unchanged; needs `attn_implementation="economize"` | nothing (reads the reference's searched pattern files, or one pattern for every head) |
 
@@ -70,8 +70,10 @@ dropped rows. When the outermost pass of an exact forward opens (never during dr
 with each row's frontier: every slot below it holds the K/V of a committed token written by an exact pass, and the
 frontier never moves back. Quantization and eviction act only below the frontier, so draft K/V stay in full
 precision and rollback of rejected drafts needs no extra work. Wrappers nest: `wrap_cache` reduces over all
-attached KV techniques in recipe order, so `kivi` composes with `kv_evict` (but not with `kv_fp8`, which raises
-`IncompatibleTechniquesError` because both quantize the same entries).
+attached KV techniques in recipe order. The built-in KV caches each store the cache layers they cover in buffers of
+their own (packed codes, fp8 bytes, eviction pools and rings), so they refuse one another with
+`IncompatibleTechniquesError`; a wrapper registered by an extension that only reads or masks the entries can nest
+with them.
 
 **Cost accounting.** `DepthTechnique.cost_summary(result)` adds the policy's `DepthMeter` to the result's cost
 summary: `entered`, `ran` and `kv_filled` layer-token counts per phase and layer, `skipped_layer_tokens`,
@@ -86,18 +88,17 @@ and `kv_stats(row)` report, per row, `kv_bytes` (committed entries held at the l
 (summed over exact passes), both again without compression (`*_full`), `kv_passes` and `kv_compression`. These
 values are modelled: KIVI counts `bits / 8` bytes per quantized element plus an fp16 scale and zero point per group
 (4 bytes each once a scale stayed in fp32), fp8 one byte per element plus an fp32 scale per token and head under
-`scale="token"`, and eviction counts the entries that remain visible, whatever storage the path really uses. Two
-more keys say what the path holds. `kv_bytes_allocated_batch` is measured: the bytes of every tensor storage of the
+`scale="token"`, and eviction counts the entries it keeps. Two more keys say what the path holds. `kv_bytes_allocated_batch` is measured: the bytes of every tensor storage of the
 cache and its wrappers (buffers, codes, scales, masks, rings), for the whole batch, the largest value at an exact
 pass. `kv_bytes_simulated` is 1.0 when the technique's path keeps the dense buffers (its `simulation()` names
-`KV_MEMORY`: masked eviction, simulated KIVI, the fused KIVI and eviction variants), so that `kv_bytes` there models a
-saving the path does not realize.
+`KV_MEMORY`), so that `kv_bytes` there models a saving the path does not realize. No built-in KV technique does this on
+`transformers`: KIVI keeps packed codes, fp8 the raw bytes, and eviction and DuoAttention only the kept entries.
 
 ## Deviations from the papers
 
 A technique whose path needs a kernel that economize does not ship is simulated: the memory and compute that a real
 kernel saves are modelled while the tensors keep their full shapes, and `technique.simulation()` (with a
-`SimulatedPathWarning` at attach) names the savings that are not realized. fp8, packed KIVI and compact eviction
+`SimulatedPathWarning` at attach) names the savings that are not realized. fp8, KIVI, eviction and DuoAttention
 store their entries for real; `kv_bytes_allocated_batch` measures what each path holds. Only the first attached
 `DEPTH` technique is used (combining two is a request in `ARCHITECTURE.md`), and every dynamic-depth technique sets `graph_safe = False`, so a model
 with one decodes without CUDA graphs.
@@ -146,10 +147,10 @@ to the paper's choice, every layer except the first three and the last, and `red
 the cosine similarity of layer input and output, as the paper does. Unlike the paper, dropped tokens still write the
 K/V of the layers they skip.
 
-**KIVI.** By default the cache stores the quantized entries as packed codes with fp16 scales and zero points and
-the recent ones in a full-precision ring (`storage="packed"`), so the memory really shrinks; the economize attention
-kernel reads the codes and other attention implementations a dense copy of one layer at a time.
-`storage="simulated"` quantizes and dequantizes in place in the dense cache, with the same tokens. Entries are quantized at the start of each exact pass,
+**KIVI.** The cache stores the quantized entries as packed codes with fp16 scales and zero points and the recent
+ones in a full-precision ring (`storage="packed"`, the only built-in storage), so the memory really shrinks; the
+economize attention kernel reads the codes and other attention implementations a dense copy of one layer at a time.
+The tests compare the tokens with a reference that quantizes and dequantizes in place in a dense cache. Entries are quantized at the start of each exact pass,
 so the K/V of a pass are read in full precision by the pass that wrote them, as in the paper's prefill. With `l`
 committed tokens, `floor(l / R) * R` keys and `max(0, l - R)` values are quantized.
 
@@ -199,8 +200,11 @@ is the `"streaming"` method of `kv_evict` restricted to the query heads of the s
 `sparsity=1.0` it equals `KVEvictConfig(method="streaming")`, with `sparsity=0` the plain model). When the
 reference prefills in chunks, later chunks already see the trimmed cache of the streaming heads; economize's prompt
 pass is one chunk, and a prompt fed in several passes is trimmed at each pass boundary as under StreamingLLM.
-The entries stay in the buffers (simulated KV memory); under `attn_implementation="economize"` the decode kernel
-skips every K/V tile no query head of a KV head sees, so the attention reads of streaming heads follow their window.
+The streaming heads of a layer keep only their sinks and ring of recent entries (the StreamingLLM buffers of
+`kv_evict` over those heads), and the retrieval heads stay in the model's cache, which allocates only their heads. In
+a layer with both kinds attention reads a transient copy of the two stores over the positions, built for each pass,
+with the evicted range hidden from the streaming query heads; a layer whose heads all stream is stored and read as
+under `kv_evict`. The tests check the tokens against a dense cache that masks the streaming heads' evicted entries.
 Patterns ship only for the models the reference trained (Llama-2-7B-32K-Instruct, Llama-3-8B-Instruct-Gradient-1048k
 and -4194k, Meta-Llama-3.1-8B-Instruct, Mistral-7B-Instruct-v0.2 and v0.3). For other models `train_pattern` runs
 the reference's gate training (`duo_attn/train.py`) and writes a pattern directory in the reference's format:
@@ -250,9 +254,9 @@ kernel over the selected pages) loads only the selected pages, so the attention 
 the context; its CPU fallback and the prefill path hide the other pages in the mask and compute the same values.
 The cache keeps every entry plus the bounds (two keys per page, `2 / page_size` of the key cache), so Quest
 saves decode time and costs a little memory. Sliding-window layers are left dense by default (`include_sliding`),
-as are layers that read another layer's cache. Quest attaches outside every quantizing or evicting wrapper and
-combines with `kv_evict`, `pyramidkv`, `duo_attention`, `kivi`, `kv_fp8` and `kv_fp8_fused`; it refuses `kivi_fused` and
-`kv_evict_fused`, which attach their own packed K/V to the same key tensor.
+as are layers that read another layer's cache. Quest attaches outside every quantizing wrapper and combines with
+`kv_fp8` and `kv_fp8_fused`. It refuses `kivi` and `kivi_fused`, which keep their layers as packed codes in a cache of their own, and the eviction
+techniques (`kv_evict`, `kv_evict_fused`, `duo_attention`), whose stores hold fewer entries than its pages index.
 
 **MInference.** `minference` changes only the prefill. Every query head of a covered layer has one of three
 patterns, given for all heads at once (`pattern`, default `"vertical_slash"`) or per head by one of the reference's
@@ -278,22 +282,24 @@ scaling in fp32 (the reference scales by `1/sqrt(head_dim)` in the model dtype) 
 the reference's offline pattern search is not ported, so models without a released pattern file use one pattern
 for every head.
 
-**Eviction mechanics.** Eviction is simulated by a keep mask per layer and KV head; a forward pre-hook on every
-decoder layer intersects the attention mask with it, in exact passes and drafts alike. Score-based methods need
-`attn_implementation` `"sdpa"` (an `AttentionTap` recomputes the probabilities of fused calls in fp32, which slows
-those passes) or `"eager"`.
+**Eviction mechanics.** Every policy keeps a keep mask per layer and KV head, and a forward pre-hook on every
+decoder layer hands the layer's attention mask to the cache. StreamingLLM stores the covered layers in rings of
+`sinks + recent + headroom + 1` slots. The score-based policies store a pool `[B, H_kv, C, D]` per covered layer
+holding only the kept entries and the new ones, with the position of every column (int64, `-1` for a hole), and
+attention reads the pool under the layer's mask gathered at those positions, so a query sees exactly the entries a
+dense cache with the evicted ones masked would show it. At each pass boundary the evicted columns become holes; the
+pool is compacted when the next pass does not fit and reallocated to `max kept + headroom` columns when at most half
+of it is in use, which frees the evicted prompt entries after SnapKV's prompt pass. The keep masks and scores stay
+per position (five bytes per position and KV head) and the pools grow in blocks of 64 columns, so the saving shows on
+long caches. The pools decode eagerly, without CUDA graphs. Score-based methods need `attn_implementation`
+`"sdpa"` (an `AttentionTap` recomputes the probabilities of fused calls in fp32, which slows those passes), `"eager"`
+or `"economize"`.
 
-**Compacted eviction (`kv_evict_fused`).** Masking leaves the attention cost of a decode step proportional to the
-prompt length. `kv_evict_fused` makes the same one-shot selection (`snapkv`, `pyramidkv` or `h2o_prefill`) and, at the end of
-the prompt pass, gathers the kept prompt entries of every layer into buffers of shape `[B, H_kv, kept, D]` together
-with their slot index and count per KV head (`economize.attention.GatheredKV`). The buffers are attached to the key
-buffer attention receives, and the `"economize"` kernel then reads entry `j < count` of a row and head from the
-compact buffers and every later entry from the dense buffers at slot `prompt_end + j - count`. It still applies the
-attention mask at the original slot of each entry, so draft trees, sliding windows and padding work unchanged. The
-dense buffers and the keep mask stay as they are, so every fallback (prefill, long query blocks, passes over
-selected rows) reads the masked dense cache. A new prompt drops the copies. The copies cost about `kept / prompt` of
-the cache in extra memory; KV quantizers are rejected because they would rewrite the prompt entries after the copy.
-In fp32 the greedy tokens equal those of `kv_evict` (cycle lengths 1 and 4, `tests/techniques/test_kv_evict_fused.py`).
+**Compacted eviction (`kv_evict_fused`).** `kv_evict_fused` makes the one-shot selection of `snapkv`, `pyramidkv`
+or `h2o_prefill` in the same pools as `kv_evict`. After the prompt pass every pool holds the kept prompt entries and
+then the generated ones, so the `"economize"` decode kernel reads `kept + generated` entries per KV head under the
+gathered mask, and draft trees, sliding windows and padding work unchanged. In fp32 the greedy tokens equal those of
+`kv_evict` (cycle lengths 1 and 4, `tests/techniques/test_kv_evict_fused.py`).
 
 **Spec decoding and the cycle length.** Under lossless drafting, SnapKV, prefill-only H2O, fp8 and every depth technique except
 GateSkip's budget rule reproduce their own greedy output for any cycle length (tested with an identity

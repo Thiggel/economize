@@ -13,14 +13,13 @@ from economize.errors import ConfigError, UnknownNameError
 from economize.runtime import phase
 from economize.techniques.kv_evict import (
     EVICTION_METHODS,
-    EvictionCache,
     KVEvictConfig,
-    KVEvictTechnique,
     PendingScores,
     WindowEvictionCache,
 )
 from economize.techniques.kv_evict.policies import keep_top
 from helpers import VOCAB, make_tiny_model, reference_greedy
+from kv_reference import use_reference_eviction
 
 PREFIX, TOTAL = 16, 48
 #: Bytes of one token's K and V over all layers of the tiny model (6 layers, 2 KV heads of width 16, fp32).
@@ -113,7 +112,11 @@ def test_trivial_settings_are_exact(attn: str, config: KVEvictConfig) -> None:
     plain.detach()
     model = economize.apply(base, config)
     logits, cache = _teacher_forced(model, seq)
-    assert torch.equal(logits, expected) and not cache.evicted
+    if config.method == "streaming":  # the window ring holds every entry at its slot
+        assert torch.equal(logits, expected)
+    else:  # the pool of kept entries is shorter than the dense cache: attention sums in another order
+        torch.testing.assert_close(logits, expected, rtol=0, atol=1e-4)
+    assert not cache.evicted
     assert model.techniques["kv_evict"].kv_stats()["kv_compression"] == 1.0
     assert torch.equal(model.decode(seq[0, :12], 16).tokens, reference_greedy(base, seq[0, :12], 16))
 
@@ -144,10 +147,14 @@ def test_streaming_keeps_sinks_and_recent_window() -> None:
     assert stats["kv_bytes_full"] == (TOTAL - 1) * TOKEN_BYTES
 
 
-def _streaming_runs(attn: str, cycle: int) -> tuple[torch.Tensor, list[list[int]], list[dict], torch.Tensor]:
+def _streaming_runs(
+    attn: str, cycle: int, reference: bool
+) -> tuple[torch.Tensor, list[list[int]], list[dict], torch.Tensor]:
     config = KVEvictConfig(recent=8, sinks=3)
     base = make_tiny_model(attn=attn)
     model = economize.apply(base, config) if cycle == 1 else _identity_jump(base, config, cycle_length=cycle)
+    if reference:
+        use_reference_eviction(model)
     logits, cache = _teacher_forced(model, _sequence())
     kept = torch.stack([cache.kept(layer) for layer in range(6)])
     results = model.decode_batch(_prompts(), [24, 17, 30])
@@ -159,13 +166,11 @@ def _streaming_runs(attn: str, cycle: int) -> tuple[torch.Tensor, list[list[int]
 
 @pytest.mark.parametrize("attn", ["sdpa", "eager"])
 @pytest.mark.parametrize("cycle", [1, 4])
-def test_streaming_window_cache_decodes_like_keep_masks(attn: str, cycle: int, monkeypatch) -> None:
-    """The window cache of StreamingLLM (one cut per row) gives the logits, tokens, kept entries and byte counts of
-    the keep-mask cache, with and without drafting."""
-    window = _streaming_runs(attn, cycle)
-    # The same method on the general keep-mask cache.
-    monkeypatch.setattr(KVEvictTechnique, "make_wrapper", lambda self, cache: EvictionCache(cache, self))
-    masks = _streaming_runs(attn, cycle)
+def test_streaming_window_cache_decodes_like_keep_masks(attn: str, cycle: int) -> None:
+    """The window ring of StreamingLLM gives the logits, tokens, kept entries and byte counts of the reference that
+    masks the evicted entries of the dense cache, with and without drafting."""
+    window = _streaming_runs(attn, cycle, reference=False)
+    masks = _streaming_runs(attn, cycle, reference=True)
     assert torch.equal(window[0], masks[0])
     assert window[1] == masks[1] and window[2] == masks[2]
     assert torch.equal(window[3], masks[3])
@@ -396,8 +401,10 @@ def test_kv_cache_techniques_clash_by_family() -> None:
     families = {name: economize.TECHNIQUES.get(name).info.family for name in ("kivi", "kv_fp8", "kv_evict")}
     quantization, eviction = Family.KV_QUANTIZATION, Family.KV_EVICTION
     assert families == {"kivi": quantization, "kv_fp8": quantization, "kv_evict": eviction}
-    model = economize.apply(make_tiny_model(), KIVIConfig(), KVEvictConfig(recent=8))  # different families combine
-    assert {"kivi", "kv_evict"} <= set(model.techniques)
+    # eviction owns the buffers of the layers it stores, so it refuses to share the cache with another KV technique
+    for other in (KIVIConfig(), FP8KVConfig()):
+        with pytest.raises((IncompatibleTechniquesError, ConfigError), match="kv_evict"):
+            economize.apply(make_tiny_model(), other, KVEvictConfig(recent=8))
 
 
 # ---- H2O's attention tap and pending scores ----

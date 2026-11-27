@@ -296,9 +296,9 @@ class QuestTechnique(KVCacheTechnique):
 
     See :class:`QuestConfig`. Training-free; no parameters.
 
-    It attaches outside every quantizing or evicting cache wrapper (``order`` 40), so that its pages reach the
-    attention kernel, and refuses techniques that attach their own packed K/V (``kivi_fused``,
-    ``kv_evict_fused``): a key tensor carries one attachment.
+    It attaches outside the fp8 cache wrappers (``order`` 40), so that its pages reach the attention kernel. It
+    refuses KIVI and the eviction techniques: their caches store the layers in packed codes or compacted pools,
+    which the page reads, indexed by logical slot, cannot address.
     """
 
     name: ClassVar[str] = QuestConfig.technique

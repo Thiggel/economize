@@ -174,8 +174,8 @@ def test_kivi_is_refused_beside_other_kv_techniques() -> None:
     """Another KV technique would wrap the cache whose buffers KIVI owns, so the recipe is refused with the reason
     (by the compatibility rules, and by attach for a recipe that gets past them)."""
     reason = economize.incompatibility(KIVIConfig(), KVEvictConfig(recent=8))
-    assert reason is not None and "packed codes" in reason
-    with pytest.raises((ConfigError, IncompatibleTechniquesError), match="packed codes|wraps the same cache"):
+    assert reason is not None and "buffers they own" in reason
+    with pytest.raises((ConfigError, IncompatibleTechniquesError), match="buffers they own"):
         economize.apply(make_tiny_model(), KIVIConfig(), KVEvictConfig(recent=8))
 
 

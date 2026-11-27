@@ -66,6 +66,11 @@ class EarlyExitTechnique(StepDrafterDefaults, Float32Parameters, Technique):
         parts = {"readout": config.head == "readout", "path": config.adaptation != "frozen"}
         return tuple(part for part in cls.info.trainable if parts.get(part, True))
 
+    @classmethod
+    def copies_layers_for(cls, config: TechniqueConfig | None = None) -> bool:
+        """``adaptation="full"`` runs trainable copies of layers ``1..r`` (:meth:`layer_copies`)."""
+        return isinstance(config, EarlyExitConfig) and config.adaptation == "full"
+
     # ---- the pieces of a draft step ----------------------------------------------------------------------------
     @property
     def layer_span(self) -> tuple[int, int]:

@@ -14,7 +14,6 @@ from economize.core.technique import TECHNIQUES
 from economize.decoding import CycleDecoder
 from economize.errors import EconomizeError
 from economize.techniques.draft_with import DraftWith, DraftWithConfig, DraftWithTechnique
-from economize.techniques.frspec import FRSpecConfig
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.kv_quant import KIVIConfig
 from economize.techniques.layer_skip import LayerSkipConfig
@@ -33,12 +32,9 @@ CASES: dict[str, list[Any]] = {
     "wanda": [PruneConfig(sparsity=0.5, semi_structured=False)],
     "lowrank": [LowRankConfig()],
     "layer_skip": [DepthPruneConfig(layers=(2, 4), num_blocks=2)],
-    "streaming": [KVEvictConfig(method="streaming", sinks=2, recent=6)],
-    "h2o": [KVEvictConfig(method="h2o", recent=4, heavy=4)],
-    "teal+int4+streaming": [
+    "teal+int4": [
         TealConfig(sparsity=0.5, greedy_step=0.1, greedy_batches=2, backend="dense"),
         QuantConfig(method="rtn", format="int4", group_size=32, backend="fake"),
-        KVEvictConfig(method="streaming", sinks=2, recent=6),
     ],
 }
 
@@ -64,8 +60,8 @@ def _acceptance(results: list[Any]) -> float:
 # ---- configuration -------------------------------------------------------------------------------------------------
 def test_registered_and_json_round_trip() -> None:
     assert TECHNIQUES.get("draft_with") is DraftWithTechnique
-    config = DraftWith(TealConfig(sparsity=0.4, backend="dense"), KVEvictConfig(method="streaming", sinks=2, recent=6))
-    assert isinstance(config, DraftWithConfig) and [c.technique for c in config.techniques] == ["teal", "kv_evict"]
+    config = DraftWith(TealConfig(sparsity=0.4, backend="dense"), QuantConfig(group_size=32, backend="fake"))
+    assert isinstance(config, DraftWithConfig) and [c.technique for c in config.techniques] == ["teal", "quant"]
     assert DraftWithConfig.from_dict(config.to_dict()) == config
     assert DraftWithConfig(techniques=list(config.to_dict()["techniques"])) == config
 
@@ -89,8 +85,7 @@ def test_greedy_draft_view_equals_plain_greedy_and_keeps_the_weights(case: str, 
     for prompt, result, n in zip(prompts, results, NEW):
         assert torch.equal(result.tokens, reference_greedy(base, prompt, n))
     assert sum(k for r in results for k, _ in r.acceptance) > 0
-    if case != "streaming":  # a window of 8 covers most of these short prompts
-        assert _acceptance(results) < 1.0  # the draft path differs from the verifier
+    assert _acceptance(results) < 1.0  # the draft path differs from the verifier
 
 
 @pytest.mark.parametrize("case", list(CASES))
@@ -108,7 +103,7 @@ def test_the_model_forward_is_unchanged_while_attached(case: str, calib: torch.T
 
 def test_rejection_at_near_zero_temperature_is_greedy(calib: torch.Tensor) -> None:
     base = make_tiny_model()
-    model = _apply(base, DraftWith(*CASES["teal+int4+streaming"]), calib=calib)
+    model = _apply(base, DraftWith(*CASES["teal+int4"]), calib=calib)
     prompts = _prompts()
     config = DecodeConfig(cycle_length=4, verifier="rejection")
     results = model.decode_batch(prompts, 24, decoding=config, selector=TopPSampler(1e-6, seed=0))
@@ -161,48 +156,28 @@ def test_cost_events_count_the_full_depth_for_weight_views(calib: torch.Tensor) 
     assert len(drafts) == sum(k for k, _ in result.acceptance)
 
 
-# ---- the KV cache of a held technique ------------------------------------------------------------------------------
-def test_a_wrapping_drafter_hands_its_cache_to_the_view(calib: torch.Tensor) -> None:
-    """FR-Spec around a draft view wraps each generation's cache with the view's eviction, which masks the draft
-    path alone: the exact passes read every entry, so the memory statistics show no compression."""
-    base = make_tiny_model()
-    ids = tuple(range(VOCAB // 2))
-    model = _apply(base, FRSpecConfig(drafter=DraftWith(*CASES["streaming"]), vocab_size=len(ids), token_ids=ids),
-                   calib=calib)
-    assert model.techniques["frspec"].wraps_cache
-    prompts = _prompts()
-    for prompt, result, n in zip(prompts, model.decode_batch(prompts, NEW), NEW):
-        assert torch.equal(result.tokens, reference_greedy(base, prompt, n))
-    held = model.techniques["frspec"].wrapped_techniques()[0].held_techniques()[0]
-    stats = held.kv_stats(0)
-    assert stats["kv_passes"] > 0 and stats["kv_compression"] == 1.0
-
-
+# ---- CUDA graphs -----------------------------------------------------------------------------------------------
 @torch.no_grad()
-def test_cpu_graph_path_restarts_the_held_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Generations on one graphed decoder (run eagerly on the CPU, see ``test_kv_graphs``) reuse the static cache,
-    and the view restarts its held technique's wrapper of the previous generation instead of building a new one."""
+def test_cpu_graph_path_decodes_like_eager(monkeypatch: pytest.MonkeyPatch, calib: torch.Tensor) -> None:
+    """Generations on one graphed decoder (run eagerly on the CPU, see ``test_kv_graphs``) reuse the static cache
+    and stay greedy."""
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: None)
     monkeypatch.setattr(CycleDecoder, "_graphable", lambda self: True)
     install()
     base = make_tiny_model("economize")
-    model = _apply(base, DraftWith(*CASES["streaming"]))
-    technique = model.techniques["draft_with"]
-    assert technique.graph_safe
+    model = _apply(base, DraftWith(*CASES["teal+int4"]), calib=calib)
+    assert model.techniques["draft_with"].graph_safe
     prompts = _prompts()
     greedy = [reference_greedy(base, p, n).tolist() for p, n in zip(prompts, NEW)]
-    wrappers = []
     for _ in range(3):
         results = model.decode_batch(prompts, NEW, decoding=DecodeConfig(cycle_length=4, cuda_graphs=True))
         assert [r.tokens.tolist() for r in results] == greedy
-        wrappers.append(technique._cache._wrappers[-1])
-    assert all(w is wrappers[0] for w in wrappers) and wrappers[0].draft_only
 
 
 # ---- save and load -------------------------------------------------------------------------------------------------
 def test_save_and_load_rebuild_the_view(tmp_path: Any, calib: torch.Tensor) -> None:
     base = make_tiny_model()
-    model = _apply(base, DraftWith(*CASES["teal+int4+streaming"]), calib=calib)
+    model = _apply(base, DraftWith(*CASES["teal+int4"]), calib=calib)
     economize.save(model, tmp_path / "dw")
     fresh = make_tiny_model()
     loaded = economize.load(fresh, tmp_path / "dw", calibration=calib)
@@ -233,7 +208,7 @@ def test_refuses_a_held_transform_that_precedes_an_outer_one(calib: torch.Tensor
 
 def test_detach_restores_the_held_techniques(calib: torch.Tensor) -> None:
     base = make_tiny_model()
-    model = _apply(base, DraftWith(*CASES["streaming"]), calib=calib)
+    model = _apply(base, DraftWith(*CASES["teal+int4"]), calib=calib)
     technique = model.techniques["draft_with"]
     technique.detach()
     assert all(t.adapter is technique.adapter for t in technique.held_techniques())
@@ -242,14 +217,10 @@ def test_detach_restores_the_held_techniques(calib: torch.Tensor) -> None:
     assert not any(module._forward_pre_hooks for module in base.model.layers)
 
 
-def test_held_eviction_keeps_every_entry_for_the_verifier(calib: torch.Tensor) -> None:
-    """Compact storage would free entries the verifying model reads: the default falls back to masked storage, and
-    an explicit ``storage="compact"`` is refused."""
-    model = _apply(make_tiny_model(), DraftWith(*CASES["streaming"]), calib=calib)
-    assert model.techniques["draft_with"].held_techniques()[0].storage == "masked"
-    with pytest.raises(ConfigError, match="verifying model"):
-        _apply(make_tiny_model(), DraftWith(KVEvictConfig(method="streaming", sinks=2, recent=6, storage="compact")),
-               calib=calib)
+def test_refuses_kv_eviction_on_the_draft_path(calib: torch.Tensor) -> None:
+    """Eviction stores only the kept entries, which would free entries the verifying model reads."""
+    with pytest.raises(ConfigError, match="cannot run on a draft path"):
+        _apply(make_tiny_model(), DraftWith(KVEvictConfig(method="streaming", sinks=2, recent=6)), calib=calib)
 
 
 # ---- GPU -----------------------------------------------------------------------------------------------------------
@@ -257,7 +228,7 @@ def test_held_eviction_keeps_every_entry_for_the_verifier(calib: torch.Tensor) -
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 def test_graphed_draft_view_is_greedy_and_replayed(calib: torch.Tensor) -> None:
     base = make_tiny_model().cuda()
-    model = _apply(base, DraftWith(*CASES["teal+int4+streaming"]), calib=calib.cuda())
+    model = _apply(base, DraftWith(*CASES["teal+int4"]), calib=calib.cuda())
     decoding = DecodeConfig(cycle_length=4, cuda_graphs=True)
     prompts = [p.cuda() for p in _prompts()]
     greedy = [reference_greedy(base, p, 24).tolist() for p in prompts]

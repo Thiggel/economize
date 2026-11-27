@@ -7,12 +7,13 @@ attended in full by every head, and the streaming heads' caches are trimmed afte
 streaming head attends to the sinks, the last ``recent`` committed entries and the entries of the running pass.
 
 The technique is the positional ``"streaming"`` method of :mod:`economize.techniques.kv_evict` restricted to the
-streaming heads: :class:`DuoAttentionCache` is a :class:`~economize.techniques.kv_evict.WindowEvictionCache` whose
-evicted range applies only to the query heads of streaming KV heads. It keeps one cut per row, reads nothing back
-from the device and runs under CUDA graphs. Eviction is simulated as in ``kv_evict``: the buffers keep every entry
-and the byte accounting counts the entries the streaming heads still see. With ``attn_implementation="economize"``
-the decode kernel skips every K/V tile that no query head of a KV head sees, so a streaming head reads only the
-tiles of its sinks and its window.
+streaming heads. :class:`DuoAttentionCache` stores the two kinds of heads apart: the retrieval heads of a layer in
+the inner cache (a buffer of ``H_retrieval`` heads over every slot), its streaming heads in the sinks and ring of
+:class:`~economize.techniques.kv_evict.CompactWindowCache` (``sinks + recent + headroom + 1`` slots), so the evicted
+entries of the streaming heads free their memory. A layer whose heads all stream is stored like ``kv_evict``. It
+keeps one cut per row, reads nothing back from the device and runs under CUDA graphs. With
+``attn_implementation="economize"`` the decode kernel skips every K/V tile that no query head of a KV head sees, so
+a streaming head reads only the tiles of its sinks and its window.
 """
 
 from __future__ import annotations
@@ -24,14 +25,15 @@ from typing import TYPE_CHECKING, ClassVar, TypedDict
 import torch
 
 from ...core.config import TechniqueConfig
-from ...core.metadata import Family, Saving, Simulation, TechniqueInfo
+from ...core.metadata import Exclusion, Family, Saving, TechniqueInfo
 from ...core.technique import Technique, register_technique
 from ...errors import ConfigError
 from ...runtime import KVCache
 from ...runtime.transfer import device_tensor
 from ...validation import check_number
 from .._kv import CacheWrapper, layer_indices
-from ..kv_evict.technique import KVEvictConfig, KVEvictTechnique, WindowEvictionCache
+from ..kv_evict.compact import _FRESH, _NARROW, CompactWindowCache
+from ..kv_evict.technique import KVEvictConfig, KVEvictTechnique
 from ..prune.technique import DepthPruneTechnique
 from .pattern import full_attention_heads, read_pattern, read_scores
 
@@ -55,7 +57,6 @@ class DuoAttentionFields(TypedDict, total=False):
     pooling: str
     beta: int
     layers: tuple[int, ...]
-    storage: str | None
     headroom: int
     sparsity: float | None
     threshold: float | None
@@ -81,13 +82,13 @@ class DuoAttentionConfig(KVEvictConfig):
             :func:`~economize.techniques.duo_attention.train_pattern` on a model with sliding-window layers lists
             its global layers there.
 
-    The remaining :class:`~economize.techniques.kv_evict.KVEvictConfig` fields belong to the ``"streaming"`` method
-    and keep their defaults. :meth:`from_pattern` reads a pattern directory together with its sink and recent
-    sizes.
+    ``headroom`` sizes the streaming heads' ring as in :class:`~economize.techniques.kv_evict.KVEvictConfig`; the
+    remaining fields belong to the ``"streaming"`` method and keep their defaults (``storage`` must stay ``None``).
+    :meth:`from_pattern` reads a pattern directory together with its sink and recent sizes.
     """
 
     technique: ClassVar[str] = "duo_attention"
-    compactable: ClassVar[bool] = False  # its cache keeps the dense buffers, see the technique's simulation
+    registered_storage: ClassVar[bool] = False  # stored by DuoAttentionCache
     pattern: str | tuple[tuple[float, ...], ...] = ()
     sparsity: float | None = 0.5
     threshold: float | None = None
@@ -176,9 +177,16 @@ def streaming_heads(config: DuoAttentionConfig, adapter: ArchAdapter) -> dict[in
     return {layer: tuple(not f for f in heads) for layer, heads in zip(rows, full, strict=True) if not all(heads)}
 
 
-class DuoAttentionCache(WindowEvictionCache):
-    """The cache of one generation under DuoAttention: a :class:`~economize.techniques.kv_evict.WindowEvictionCache`
-    whose evicted range applies only to the streaming heads.
+class DuoAttentionCache(CompactWindowCache):
+    """The cache of one generation under DuoAttention: a :class:`~economize.techniques.kv_evict.CompactWindowCache`
+    for the streaming heads, the inner cache for the retrieval heads.
+
+    In a layer with both kinds of heads the retrieval heads' K/V go to the inner cache (which allocates a buffer of
+    their heads only) and the streaming heads' K/V to the owned sinks and ring. Attention gets both laid out over the
+    logical slots, ``[B', H_kv, slots, D]`` (a transient copy per pass and layer, assembled from the two stores),
+    under the layer's mask with the evicted range hidden in the streaming query heads, so every head sees what it
+    would see in a dense cache with the streaming heads' evicted entries masked. A layer whose heads all stream is
+    stored and attended like ``kv_evict``.
 
     Attributes:
         streaming: Per covered cache layer, ``True`` for each streaming KV head (layers without one are not covered).
@@ -187,26 +195,46 @@ class DuoAttentionCache(WindowEvictionCache):
     def __init__(self, inner: KVCache, owner: DuoAttentionTechnique) -> None:
         self.streaming = owner.streaming
         self._groups = {layer: owner.query_group(layer) for layer in self.streaming}
-        self._heads: dict[int, torch.Tensor] = {}  # per cache layer: [1, H_q, 1, 1] on the cache's device
+        self._heads: dict[int, torch.Tensor] = {}  # per mixed cache layer: [1, H_q, 1, 1] on the cache's device
+        self._split: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}  # per mixed layer: retrieval, streaming heads
         super().__init__(inner, owner)
 
     def covers(self, layer_idx: int) -> bool:
         return layer_idx in self.streaming and super().covers(layer_idx)
 
-    def evicting_heads(self, layer_idx: int, device: torch.device) -> torch.Tensor | None:
-        heads = self._heads.get(layer_idx)
-        if heads is None or heads.device != device:
-            self._place_heads(device)
-            heads = self._heads[layer_idx]
-        return heads
+    def _mixed(self, layer_idx: int) -> bool:
+        """Whether covered cache layer ``layer_idx`` has retrieval heads too."""
+        return not all(self.streaming[layer_idx])
+
+    def owned_buffers(self) -> dict[int, torch.Tensor]:
+        return {
+            layer: self.stand_in(
+                keys.shape[0], len(self.streaming[layer]), self.num_slots, keys.shape[3], keys.dtype, keys.device
+            )
+            for layer, keys in self._store.keys.items()
+        }
 
     def _place_heads(self, device: torch.device) -> None:
-        """Copy the streaming query heads of every covered layer to ``device`` (kept at fixed addresses)."""
+        """Copy the head split of every mixed layer to ``device`` (kept at fixed addresses for CUDA graphs)."""
         for layer, heads in self.streaming.items():
+            if not self._mixed(layer):
+                continue
             current = self._heads.get(layer)
             if current is None or current.device != device:
                 query = [h for h in heads for _ in range(self._groups[layer])]
                 self._heads[layer] = device_tensor(query, device, torch.bool).view(1, -1, 1, 1)
+                retrieval = [index for index, h in enumerate(heads) if not h]
+                streaming = [index for index, h in enumerate(heads) if h]
+                self._split[layer] = (device_tensor(retrieval, device), device_tensor(streaming, device))
+
+    def _heads_on(self, layer_idx: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The streaming query heads ``[1, H_q, 1, 1]`` and the retrieval and streaming KV head indices of mixed
+        layer ``layer_idx`` on ``device``."""
+        heads = self._heads.get(layer_idx)
+        if heads is None or heads.device != device:
+            self._place_heads(device)
+            heads = self._heads[layer_idx]
+        return (heads, *self._split[layer_idx])
 
     def _sync(self, device: torch.device | None = None) -> torch.Tensor | None:
         target = super()._sync(device)
@@ -214,6 +242,107 @@ class DuoAttentionCache(WindowEvictionCache):
             self._place_heads(target.device)  # outside any recorded graph: the pass boundary
         return target
 
+    # ---- masks --------------------------------------------------------------------------------------------------
+    def attention_mask(self, layer_idx: int, mask: torch.Tensor | None) -> torch.Tensor | None:
+        if not self._owns(layer_idx) or not self._mixed(layer_idx):
+            return super().attention_mask(layer_idx, mask)
+        kind, labels = self._plan(layer_idx, mask)
+        if not isinstance(mask, torch.Tensor):  # only a prompt pass gets here: the new keys alone, in order
+            return mask
+        heads = self._heads_on(layer_idx, mask.device)[0]
+        if kind == _FRESH:
+            span = self._span(self._query_slots())
+            if span is not None:
+                return mask[..., span[0] : span[1]]
+            return self._visible(mask, labels, heads)
+        return self._hidden_in_streaming(mask, labels, heads)
+
+    def _hidden_in_streaming(self, mask: torch.Tensor, labels: torch.Tensor, heads: torch.Tensor) -> torch.Tensor:
+        """``mask`` over the logical slots without, in the streaming query heads ``heads``, the slots the streaming
+        heads do not hold (``labels`` ``[B', K]``: the logical slots they hold after the write) and the evicted range.
+        Padding queries keep their mask."""
+        labels = labels.to(mask.device)
+        batch = labels.shape[0]
+        present = torch.zeros(batch, self.num_slots + 1, dtype=torch.bool, device=mask.device)
+        present.scatter_(1, torch.where(labels >= 0, labels, torch.full_like(labels, self.num_slots)), True)
+        slot = torch.arange(self.num_slots, device=mask.device)
+        cut = self._cut(mask.device)
+        hidden = ~present[:, : self.num_slots] | ((slot >= self.sinks) & (slot < cut[:, None]))
+        hidden = hidden[:, : mask.shape[-1]]
+        padding = (self._query_slots(batch).to(mask.device) == self.trash_slot)[:, None, :, None]
+        hidden = hidden[:, None, None, :] & ~padding & heads
+        if mask.dtype == torch.bool:
+            return mask & ~hidden
+        return mask.masked_fill(hidden, torch.finfo(mask.dtype).min)
+
+    # ---- writes -------------------------------------------------------------------------------------------------
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, *args: object, **kwargs: object
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self._owns(layer_idx) or not self._mixed(layer_idx):
+            return super().update(key_states, value_states, layer_idx, *args, **kwargs)
+        route = self._route.pop(layer_idx, None)
+        if route is None:
+            raise ConfigError(
+                f"cache layer {layer_idx} was written without the duo_attention layer hook (its cache needs it)"
+            )
+        kind, labels = route
+        _, retrieval, streaming = self._heads_on(layer_idx, key_states.device)
+        stream_k, stream_v = key_states.index_select(1, streaming), value_states.index_select(1, streaming)
+        if kind == _FRESH:
+            self.inner.write(layer_idx, key_states.index_select(1, retrieval), value_states.index_select(1, retrieval))
+            self._prune_write(layer_idx, stream_k, stream_v)
+            return key_states, value_states
+        full_k, full_v = self.inner.update(
+            key_states.index_select(1, retrieval), value_states.index_select(1, retrieval), layer_idx, *args, **kwargs
+        )
+        if kind == _NARROW:
+            ring_k, ring_v = self._ring_write(layer_idx, stream_k, stream_v, labels)
+        else:
+            ring_k, ring_v = self._owned(layer_idx)
+            ring_k = torch.cat([ring_k, stream_k.to(ring_k.dtype)], dim=2)
+            ring_v = torch.cat([ring_v, stream_v.to(ring_v.dtype)], dim=2)
+            self._prune_write(layer_idx, stream_k, stream_v)
+        return (
+            self._assemble(full_k, ring_k, labels, retrieval, streaming),
+            self._assemble(full_v, ring_v, labels, retrieval, streaming),
+        )
+
+    def _assemble(
+        self, full: torch.Tensor, ring: torch.Tensor, labels: torch.Tensor, retrieval: torch.Tensor,
+        streaming: torch.Tensor,
+    ) -> torch.Tensor:
+        """The retrieval heads' buffer ``full`` ``[B', H_r, slots, D]`` and the streaming heads' keys ``ring``
+        ``[B', H_s, K, D]`` at logical slots ``labels`` ``[B', K]`` as one ``[B', H_kv, slots, D]`` tensor."""
+        batch, _, slots, dim = full.shape
+        out = full.new_empty(batch, retrieval.shape[0] + streaming.shape[0], slots, dim)
+        out.index_copy_(1, retrieval, full)
+        out.index_copy_(1, streaming, self._spread(ring.to(full.dtype), labels))
+        return out
+
+    def write(self, layer_idx: int, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        if not self._owns(layer_idx) or not self._mixed(layer_idx):
+            super().write(layer_idx, key_states, value_states)
+            return
+        _, retrieval, streaming = self._heads_on(layer_idx, key_states.device)
+        self.inner.write(layer_idx, key_states.index_select(1, retrieval), value_states.index_select(1, retrieval))
+        self._store_write(layer_idx, key_states.index_select(1, streaming), value_states.index_select(1, streaming))
+
+    def read(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self._owns(layer_idx) or not self._mixed(layer_idx):
+            return super().read(layer_idx)
+        if layer_idx not in self._store.keys:
+            raise KeyError(f"layer {layer_idx} has not written to the cache yet")
+        full_k, full_v = self.inner.read(layer_idx)
+        _, retrieval, streaming = self._heads_on(layer_idx, full_k.device)
+        ring_k, ring_v = self._owned(layer_idx)
+        held = self._owned_held(layer_idx)
+        return (
+            self._assemble(full_k, ring_k, held, retrieval, streaming),
+            self._assemble(full_v, ring_v, held, retrieval, streaming),
+        )
+
+    # ---- accounting ---------------------------------------------------------------------------------------------
     def _window_bytes(
         self, layer_idx: int, keys: torch.Tensor, committed: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -248,11 +377,11 @@ class DuoAttentionTechnique(KVEvictTechnique):
         family=Family.KV_EVICTION,
         saves=Saving.KV_MEMORY | Saving.COMPUTE,
         lossless=False,
-        simulated=Simulation(
-            Saving.KV_MEMORY,
-            "keeps the streaming heads' evicted entries in the cache, since a layer's buffer holds all its KV heads "
-            "and its retrieval heads keep every entry (the decode kernel of attn_implementation=\"economize\" skips "
-            "the evicted entries, other attention implementations mask them)",
+        excludes=(
+            Exclusion(Family.KV_QUANTIZATION, "both store the cache's layers in buffers they own"),
+            Exclusion(
+                Family.SPARSE_DECODE, "the sparse reads index the logical slots, which the streaming heads compact"
+            ),
         ),
     )
     config: DuoAttentionConfig
@@ -277,6 +406,8 @@ class DuoAttentionTechnique(KVEvictTechnique):
         return reason
 
     def make_wrapper(self, cache: KVCache) -> CacheWrapper:
+        if isinstance(cache, CacheWrapper):  # attach() refuses every recipe that gets here
+            raise ConfigError(f"{self.name}: another wrapper ({type(cache).__name__}) owns the cache buffers")
         return DuoAttentionCache(cache, self)
 
     def describe(self) -> dict[str, object]:

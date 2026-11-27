@@ -12,10 +12,10 @@ which the ``"economize"`` attention kernel realizes by loading only the selected
     hf_model = AutoModelForCausalLM.from_pretrained(name, attn_implementation="economize")
     model = economize.apply(hf_model, QuestConfig(page_size=16, token_budget=2048))
 
-Prompts attend densely, as do the first ``dense_layers`` layers and sliding-window layers. Quest combines with KV
-eviction (``kv_evict``, ``pyramidkv``, ``duo_attention``) and with the simulated or fp8 KV quantizers (``kv_fp8``,
-``kv_fp8_fused``); it refuses
-the techniques that attach their own packed K/V to the keys (``kivi_fused``, ``kv_evict_fused``).
+Prompts attend densely, as do the first ``dense_layers`` layers and sliding-window layers. Quest combines with the
+fp8 KV quantizers (``kv_fp8``, ``kv_fp8_fused``). It refuses the caches that store the entries elsewhere than the
+logical slots its pages index: the packed codes of ``kivi`` and ``kivi_fused`` and the kept entries of ``kv_evict``,
+``kv_evict_fused`` and ``duo_attention``.
 """
 
 from __future__ import annotations

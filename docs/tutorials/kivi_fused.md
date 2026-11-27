@@ -4,18 +4,16 @@
 
 `kivi_fused` is [KIVI](kivi.md) [@liu2024kivi] with the read path of the paper's kernels. The quantization is the
 same: keys per channel and values per token in groups of `group_size`, the last `residual_length` tokens in full
-precision, 2, 4 or 8 bits. Besides writing the dequantized entries back into the dense cache, as `kivi` does, the
-technique keeps the packed integer codes with their fp16 scales and zero points and attaches them to the key tensor
-that attention receives. economize's attention kernel then reads the codes of the quantized entries and dequantizes
-them in registers, and reads the dense buffers only for the full-precision residual. A decoding step therefore moves
-about as many bytes as the quantized cache holds. The output is the same as that of `kivi`, bit for bit. Like
-`kivi` the method is lossy and trains nothing.
+precision, 2, 4 or 8 bits. The storage is that of `kivi`: the packed integer codes with their fp16 scales and zero
+points and a short full-precision ring of the recent entries, with no dense buffer for the quantized layers.
+`kivi_fused` requires economize's attention kernel, which reads the codes of the quantized entries and dequantizes
+them in registers, and reads the ring only for the full-precision residual. A decoding step therefore moves about as
+many bytes as the quantized cache holds. The output is the same as that of `kivi`, bit for bit. Like `kivi` the
+method is lossy and trains nothing.
 
-The dense buffers stay allocated next to the codes, so the KV memory saving is still counted from the codes and not
-realized on the device; `kivi`, whose default storage keeps only the codes and a short full-precision ring, realizes
-it. Prefer `kivi_fused` on a CUDA GPU when decoding speed matters. Prefer `kivi` when memory matters, on other
-devices, with other attention implementations, and in combinations that `kivi_fused` refuses (Quest and the compacted
-cache of `kv_evict_fused`, which attach their own data to the same key tensor).
+`kivi` reads the same codes when the model runs the economize kernel and a dense copy of one layer at a time under
+`sdpa` or `eager`. `kivi_fused` differs only in refusing the attention implementations that cannot read the codes, so
+prefer it when a recipe must decode on the kernel path and `kivi` on other devices and implementations.
 
 ## Setup
 
@@ -66,8 +64,8 @@ model.detach()
 ```
 
 On a GPU, `usage_summary()["calls"]` counts the decoding steps that read the packed codes under the path
-`kernel_kivi`. On a CPU every call falls back to `sdpa` over the dense buffers, which hold the same dequantized
-values, so the tokens do not change.
+`kernel_kivi`. On a CPU every call falls back to `sdpa` over a transient dense copy of the dequantized entries, so
+the tokens do not change.
 
 The technique checks the attention implementation when it is applied. On a model that runs `sdpa` or `eager` it
 raises an `IncompatibleTechniquesError` that names the implementations it accepts:
@@ -83,15 +81,16 @@ base.set_attn_implementation("economize")
 
 ## Combining with other techniques
 
-`kivi_fused` composes with masked eviction (`kv_evict`), with MInference and with every drafter. It refuses `quest`
-and `kv_evict_fused`, and `economize.core.compatibility.incompatibility` gives the reason:
+`kivi_fused` composes with MInference and with every drafter. It refuses the other KV quantizers, the eviction
+techniques (`kv_evict`, `kv_evict_fused`, `duo_attention`) and `quest`, and
+`economize.core.compatibility.incompatibility` gives the reason:
 
 ```python
 from economize.core.compatibility import incompatibility
 from economize.techniques.kv_evict import KVEvictConfig
 from economize.techniques.quest import QuestConfig
 
-print(economize.compatible(FusedKIVIConfig(), KVEvictConfig(method="snapkv")))   # True
+print(economize.compatible(FusedKIVIConfig(), KVEvictConfig(method="snapkv")))   # False
 print(incompatibility(FusedKIVIConfig(), QuestConfig()))
 ```
 

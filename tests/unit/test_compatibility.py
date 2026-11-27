@@ -193,17 +193,10 @@ def test_backends_are_reported() -> None:
     assert {"transformers", "vllm", "sglang"} <= set(economize.backend_support("jump"))
 
 
-SIMULATED_REFERENCES = [
-    TealConfig(backend="dense"), KIVIConfig(storage="simulated"), KVEvictConfig(storage="masked"),
-    KVEvictConfig(method="h2o", heavy=4),
-    PruneConfig(semi_structured=False), QuantConfig(backend="fake"),
-]
+SIMULATED_REFERENCES = [TealConfig(backend="dense"), PruneConfig(semi_structured=False), QuantConfig(backend="fake")]
 
 
-@pytest.mark.parametrize(
-    "name", SIMULATED_REFERENCES,
-    ids=["teal-dense", "kivi", "kv_evict-masked", "h2o", "prune-masked", "quant-fake"],
-)
+@pytest.mark.parametrize("name", SIMULATED_REFERENCES, ids=["teal-dense", "prune-masked", "quant-fake"])
 def test_simulated_hugging_face_paths_are_reported(name: object) -> None:
     support = economize.backend_support(name)["transformers"]  # type: ignore[arg-type]
     assert support.status is SupportStatus.SIMULATED
@@ -228,7 +221,18 @@ def test_the_kernel_decides_whether_a_path_is_simulated() -> None:
     assert _status(PruneConfig(semi_structured=False), "transformers") is SupportStatus.SIMULATED  # masked dense
     assert _status(PruneConfig(sparsity=0.5), "transformers") is SupportStatus.UNSUPPORTED  # no unstructured kernel
     assert _status("kv_evict", "transformers") is SupportStatus.REAL  # streaming in compact storage
+    assert _status(KVEvictConfig(method="h2o", heavy=4), "transformers") is SupportStatus.REAL  # compact pools
+    assert _status("kv_evict_fused", "transformers") is SupportStatus.REAL  # compact pools
+    assert _status("duo_attention", "transformers") is SupportStatus.REAL  # per-head storage
     assert _status("kivi", "transformers") is SupportStatus.REAL  # packed codes
+
+
+@pytest.mark.parametrize(
+    ("config", "storage"), [(KIVIConfig, "simulated"), (KVEvictConfig, "masked")], ids=["kivi", "kv_evict"]
+)
+def test_the_kv_caches_have_no_simulated_storage(config: type, storage: str) -> None:
+    with pytest.raises(economize.ConfigError, match="storage must be one of"):
+        config(storage=storage)
 
 
 def test_serving_backends_report_dense_and_missing_paths() -> None:

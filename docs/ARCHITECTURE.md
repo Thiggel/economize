@@ -443,9 +443,12 @@ all lossy and training-free. Their shared code is `techniques/_kv` (the leading 
 discovery). Its `base.py` holds `KVCacheTechnique` (re-exported by `kv_quant` for old imports) with
 `make_wrapper(cache)`, `kv_stats(row)`, `cost_summary(result, row)` and `graph_safe = False`, and the helpers
 `check_positional` and `layer_indices`. A technique's `info.family` (`core/metadata.py`) is `Family.KV_QUANTIZATION`
-for `kivi` and `kv_fp8` and `Family.KV_EVICTION` for `kv_evict`; both families are exclusive, so a quantizer composes
-with an evictor but not with a second quantizer, and a third-party technique joins this rule by declaring one of the
-families (or a new `Family` of its own). `wrapper.py` holds `CacheWrapper`, `SlotStore`, `KVStats`, `RowStats`, `LayerBytes`, `find_wrapper`,
+for `kivi` and `kv_fp8` and `Family.KV_EVICTION` for `kv_evict`; both families are exclusive, and the built-in
+techniques of the two families also exclude each other, because each stores the layers it covers in buffers of its
+own. A third-party technique joins these rules by declaring one of the families (or a new `Family` of its own).
+`Technique.copies_layers_for(config)` says whether a configuration runs copies of base layers that write the cache
+(`jump`, `dmtd` and `early_exit` with `adaptation="full"`); the KV caches that hook the base layers refuse those
+configurations in `conflict`. `wrapper.py` holds `CacheWrapper`, `SlotStore`, `KVStats`, `RowStats`, `LayerBytes`, `find_wrapper`,
 `frontiers` and `innermost`; `write_slots` (writing a pass's states at its slots, trash slot included) lives in
 `modules/kv_cache.py` and is shared by `PositionalKVCache`, `DraftKVCache` and the wrappers' `SlotStore`.
 
@@ -466,44 +469,46 @@ exact passes, with and without compression.
   a registered factory of the generation's cache. `"packed"` (default, `PackedKIVICache`) keeps no dense buffer
   for a covered layer: packed codes for every slot, fp16 scales and zero points, and a ring of
   `residual_length + headroom` full-precision entries (slot `s` at `s % ring`, the trash slot after the ring). It
-  quantizes at the same pass boundaries as the simulated storage, packing from the ring, or for a long prompt pass
-  straight from a transient dense copy. Attention implementations that accept `packed_kv={"kivi"}` get stand-ins
+  quantizes at each exact pass boundary, packing from the ring, or for a long prompt pass straight from a transient
+  dense copy. Attention implementations that accept `packed_kv={"kivi"}` get stand-ins
   carrying a `KIVIPacked` with the codes and the rings for passes of at most `headroom` queries; every other read
   gets a transient dense copy (dequantized prefix, ring above it). Overwriting an unquantized ring entry and an
   fp16 scale overflow set device flags that the next pass boundary turns into a `ConfigError`. The packed storage
-  is not graph-safe. `"simulated"` (`KIVICache`) quantizes in place (quantize, then dequantize in the cache dtype)
-  with float32 scales, so fp16 caches do not overflow; it is the storage when another KV technique wraps the
-  same cache.
-- `kivi_fused` subclasses KIVI and also stores the packed codes (8/bits per byte) and fp16 scale and zero point of
-  every quantized entry. It attaches them (`economize.attention.attach_packed`) to a view of the key buffer it
-  returns, and a kernel registered with `packed_kv={"kivi"}` reads the codes for the quantized prefix of each row and
-  the dense buffers for the full-precision rest. The dequantization uses unfused multiply and add, so the kernel
-  equals the dense kernel over the dequantized buffers bit for bit, and every fallback (prefill, a pass over
-  selected rows, an fp16 overflow of a scale) reads the dense buffers with the same result. The dense buffers stay
-  allocated, so the technique saves attention bandwidth and no memory.
-- `kv_evict_fused` subclasses the eviction cache for methods that select once (`EvictionMethod.selects_once`). At
-  the end of the prompt pass it gathers the kept prompt entries of every layer into compact per-KV-head buffers
-  (`economize.attention.GatheredKV`: keys, values, slot index, count per head, prompt end per row) and attaches them
-  to the key buffer of later reads; a kernel registered with `packed_kv={"gathered"}` reads the compact entries and
-  the dense entries after the prompt. Attachments are made only for whole-batch reads of the buffer the copies came
-  from, and a write below a row's prompt end drops them.
+  is not graph-safe and the only built-in storage; a recipe in which another KV technique would wrap the same
+  cache is refused. The quantize-dequantize cache the tests compare it with lives in `tests/kv_reference.py`.
+- `kivi_fused` subclasses KIVI with the same packed storage and requires a kernel registered with
+  `packed_kv={"kivi"}`, which reads the codes for the quantized prefix of each row and the ring for the
+  full-precision rest; the reads that the kernel does not take (prefill, a pass over selected rows) get the
+  transient dense copy.
+- `kv_evict_fused` restricts `kv_evict` to methods that select once (`EvictionMethod.selects_once`) and to a
+  registered attention kernel, over the same per-KV-head pools (`FusedEvictionCache` subclasses
+  `CompactEvictionCache`): after the prompt pass a pool holds only the kept prompt entries and the generated ones.
 - `kv_fp8` stores raw `uint8` bytes in the inner cache and converts on every write and read (drafts included).
 - `kv_fp8_fused` subclasses it and returns fp8 views from `update()`, so attention receives the stored bytes. Its
   `validate` requires an attention kernel registered with `fp8_kv=True` (`economize.attention.accepts_fp8_kv`); the
   `"economize"` kernel decodes the bytes in registers and its fallback path (prefill, score taps) upcasts first.
-- Eviction is a keep mask `[B, H_kv, slots]` per layer; a forward pre-hook on every decoder layer intersects the
-  attention mask with it, so drafts never read an evicted entry either. Buffers keep their size and positions
-  are never reassigned (rotary is applied before caching). Score-based methods read attention probabilities
+- Every eviction method keeps a keep mask `[B, H_kv, slots]` per layer; a forward pre-hook on every decoder layer
+  hands the layer's attention mask to the cache, which applies the keep mask, so drafts never read an evicted entry
+  either. Positions are never reassigned (rotary is applied before caching). Score-based methods read attention probabilities
   from eager attention or, under SDPA, from `kv_evict.tap.AttentionTap`, a `TorchFunctionMode` that recomputes
   the probabilities of fused calls in fp32 during exact passes. New methods register in `EVICTION_METHODS`.
-- Positional methods store compactly by default (`EVICTION_STORAGES`, `storage="compact"`):
-  `kv_evict.compact.CompactWindowCache` owns the K/V of its covered layers in buffers of
+- The storage is a registry (`EVICTION_STORAGES`, one built-in entry `"compact"`). Positional methods use
+  `kv_evict.compact.CompactWindowCache`, which owns the K/V of its covered layers in buffers of
   `sinks + recent + headroom + 1` physical slots and maps logical slot `s` to `s` below the sinks and to a ring
   position above them; the last slot takes the writes of padding. The inner cache allocates no buffer for those
   layers (`KVCacheWrapper.owned_buffers`, and `positional_buffers()` hands CUDA graphs zero-stride stand-ins of
-  logical shape). It keeps the logical keep mask of the masked storage, so both decode the same tokens, and
-  reorder, gather (trees), rollback and restart act on the physical buffers. New storages register an
-  `EvictionStorage`.
+  logical shape). Reorder, gather (trees), rollback and restart act on the physical buffers, and the buffers are
+  graph-safe. Score-based methods use `kv_evict.compact_scored.CompactEvictionCache`: a pool
+  `[B, H_kv, C, D]` per covered layer of the kept and new entries with an int64 position per column (`-1` for a
+  hole), read under the layer's mask gathered at those positions. Evicted columns become holes at each pass
+  boundary; the pool is compacted when a pass does not fit and reallocated to `max kept + headroom` columns
+  when at most half is in use. Both read kept counts back from the device, so the pools are not graph-safe.
+  `duo_attention`'s `DuoAttentionCache` subclasses `CompactWindowCache` for the streaming KV heads and leaves the
+  retrieval heads in the inner cache; a layer with both reads a transient copy laid out over the positions. Every
+  path that cannot store only the kept entries (another KV technique on the same cache, an attention
+  implementation other than `sdpa`, `eager` or a registered kernel, shared or copied KV layers, the draft path of
+  `draft_with`) is refused with the reason. The masked dense cache the tests compare against lives in
+  `tests/kv_reference.py`. New storages register an `EvictionStorage`.
 
 ### 3.5 Dynamic depth (`LayerPolicy`)
 

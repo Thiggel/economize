@@ -279,6 +279,11 @@ class KIVITechnique(KVCacheTechnique):
                 f"{cls.name} stores its layers as packed codes in a cache it owns, and {other.name} wraps the same "
                 "cache"
             )
+        if reason is None and other.copies_layers_for(other_config):
+            reason = (
+                f"{other.name} runs trainable copies of the model's layers, which write the cache outside the layers "
+                f"that {cls.name} packs"
+            )
         return reason
 
     def reads_packed(self) -> bool:
