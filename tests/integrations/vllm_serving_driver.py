@@ -240,6 +240,8 @@ def _recipes() -> dict[str, Callable[[Any, Any, argparse.Namespace], Any]]:
     def teal(*extra: Any, **config: Any) -> Callable[[Any, Any, argparse.Namespace], Any]:
         def build(base: Any, tok: Any, args: argparse.Namespace) -> Any:
             options = {"sparsity": 0.5, "allocation": "uniform", "backend": "reference", **config}  # calibration only
+            if options["backend"] == "triton":  # the sparse GEMV refuses CPU weights at attach
+                base.to("cuda")
             return economize.apply(base, *extra, TealConfig(**options), calibration=_calibration(tok))
 
         return build
@@ -461,7 +463,7 @@ def _kv_pages(model: Any) -> list[list[Any]]:
 
 
 #: Recipes whose modules hold CUDA kernel weights that cannot move to the CPU.
-GPU_ONLY_RECIPES = {"quant_marlin_int4", "quant_machete_int4"}
+GPU_ONLY_RECIPES = {"quant_marlin_int4", "quant_machete_int4", "teal_triton", "lowrank_teal_triton"}
 
 #: Recipes whose model only exports (compressed-tensors refuses a forward), with the recipe that quantizes the same
 #: way (same method, grid and groups) on a kernel economize runs: ``--hf`` decodes that one as the reference.
