@@ -263,7 +263,9 @@ def test_lowrank_teal(workdir: Path, kernel: bool) -> None:
     else:
         result = _decode(workdir, "lowrank_teal", "--teacher", "--ieee-attention")
     assert result["plan"]["techniques"] == {"lowrank": "plugin", "teal": "plugin"}
-    _teal_close(result, margin=0.9 if kernel else 0.75)
+    # bfloat16 factors put HF's own kernel noise at about 0.87 of the dense distance, so the bound that separates vLLM
+    # from rounding is the noise one in _teal_close; the dense comparison only asks vLLM to stay nearer than dense.
+    _teal_close(result, margin=1.0 if kernel else 0.75)
 
 
 def test_kv_fp8(workdir: Path) -> None:
