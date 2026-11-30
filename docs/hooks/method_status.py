@@ -6,7 +6,10 @@ checks the file: every field, every status, every technique against the registry
 and every referenced study against ``docs/data/reproductions.yaml``. A malformed entry raises
 :class:`MethodStatusError` (a ``ValueError``) that names the method and the field, so it fails ``mkdocs build``.
 
-Placeholder, replaced on every page that contains it: :data:`PLACEHOLDER` (``<!-- method-status -->``).
+Placeholders, replaced on every page that contains them: :data:`PLACEHOLDER` (``<!-- method-status -->``, the status
+tables followed by the replication table) and :data:`REPLICATIONS` (``<!-- replications -->``, the replication table
+alone). A method's optional ``replicated`` field names the setting at which the economize authors ran it in their own
+benchmark, independently of the paper's setting.
 
 README.md holds a copy of the same table with absolute links into the documentation site, between
 :data:`README_START` and :data:`README_END`. ``python docs/hooks/method_status.py --write-readme`` refreshes it and
@@ -27,6 +30,8 @@ from typing import Any
 
 #: Replaced by the generated table.
 PLACEHOLDER = "<!-- method-status -->"
+#: Replaced by the table of methods replicated at the economize benchmark setting.
+REPLICATIONS = "<!-- replications -->"
 #: The data file, relative to the docs directory.
 DATA = Path("data") / "method_status.yaml"
 #: The schema version this hook reads (the top-level key ``schema``).
@@ -44,7 +49,7 @@ README_END = "<!-- method-status:end -->"
 #: The documentation site that README.md links into.
 SITE = "https://thiggel.github.io/economize/"
 
-_KEYS = {"required": ("method", "technique", "paper", "status"), "optional": ("result", "studies", "note")}
+_KEYS = {"required": ("method", "technique", "paper", "status"), "optional": ("result", "studies", "note", "replicated")}
 _ARXIV = re.compile(r"\d{4}\.\d{4,5}")
 _HOOKS = Path(__file__).resolve().parent
 
@@ -62,6 +67,7 @@ class Method:
     result: str = ""
     studies: tuple[str, ...] = ()
     note: str = ""
+    replicated: str = ""
 
 
 def _sibling(name: str) -> Any:
@@ -125,8 +131,9 @@ def _method(entry: Any, index: int, techniques: set[str] | None, studies: set[st
         unknown_ids = [name for name in ids if name not in studies]
         if unknown_ids:
             raise _fail(where, f"unknown study id(s) {', '.join(unknown_ids)} (see docs/data/reproductions.yaml)")
+    replicated = _text(entry, "replicated", where) if "replicated" in entry else ""
     return Method(text["method"], text["technique"], _paper_url(text["paper"], where), text["status"], result,
-                  tuple(ids), note)
+                  tuple(ids), note, replicated)
 
 
 def validate(data: Any, techniques: set[str] | None = None, studies: set[str] | None = None) -> list[Method]:
@@ -216,16 +223,47 @@ def render_table(methods: list[Method], site: str = "") -> str:
     return "\n".join(parts)
 
 
+def render_replications(methods: list[Method], site: str = "") -> str:
+    """The methods with a ``replicated`` setting, one line each (empty when there are none).
+
+    Args:
+        methods: The validated methods.
+        site: The prefix of documentation links, as for :func:`render_table`.
+    """
+    replicated = [method for method in methods if method.replicated]
+    if not replicated:
+        return ""
+
+    def page(name: str) -> str:
+        return f"{site}{name}/" if site else f"{name}.md"
+
+    parts = [f"**Replicated at the economize benchmark setting** ({len(replicated)} methods)", "",
+             "| Method | Technique | Setting |", "|---|---|---|"]
+    parts += [f"| [{_cell(method.method)}]({method.paper_url}) | "
+              f"[`{method.technique}`]({page('tutorials/' + method.technique)}) | {_cell(method.replicated)} |"
+              for method in replicated]
+    return "\n".join(parts)
+
+
+def _full(methods: list[Method], site: str = "") -> str:
+    replications = render_replications(methods, site)
+    table = render_table(methods, site)
+    return f"{table}\n\n{replications}" if replications else table
+
+
 def render(markdown: str, docs_dir: str | Path) -> str:
-    """``markdown`` with :data:`PLACEHOLDER` replaced by the table of ``docs_dir / DATA``."""
-    if PLACEHOLDER not in markdown:
+    """``markdown`` with :data:`PLACEHOLDER` and :data:`REPLICATIONS` replaced by the tables of ``docs_dir / DATA``."""
+    if PLACEHOLDER not in markdown and REPLICATIONS not in markdown:
         return markdown
-    return markdown.replace(PLACEHOLDER, render_table(load(docs_dir)))
+    methods = load(docs_dir)
+    if PLACEHOLDER in markdown:
+        markdown = markdown.replace(PLACEHOLDER, _full(methods))
+    return markdown.replace(REPLICATIONS, render_replications(methods))
 
 
 def readme_section(docs_dir: str | Path) -> str:
-    """README.md's copy of the table, markers included."""
-    return f"{README_START}\n{render_table(load(docs_dir), SITE)}\n{README_END}"
+    """README.md's copy of the tables, markers included."""
+    return f"{README_START}\n{_full(load(docs_dir), SITE)}\n{README_END}"
 
 
 def update_readme(readme: str, docs_dir: str | Path) -> str:

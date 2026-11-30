@@ -69,6 +69,7 @@ def test_jump_stays_out_of_the_table() -> None:
         (lambda entry: entry.update(paper="arxiv"), "'paper' must be an arXiv id"),
         (lambda entry: entry.update(studies=["no-such-study"]), "unknown study id"),
         (lambda entry: entry.update(colour="red"), "unknown field(s) colour"),
+        (lambda entry: entry.update(replicated=" "), "'replicated' must be a non-empty string"),
     ],
 )
 def test_a_malformed_entry_names_the_method_and_the_field(change: Any, message: str) -> None:
@@ -86,3 +87,16 @@ def test_an_uncovered_technique_fails_the_build() -> None:
     document["methods"] = [entry for entry in document["methods"] if entry["technique"] != "kivi"]
     with pytest.raises(hook.MethodStatusError, match="without an entry: kivi"):
         hook.validate(document, techniques={entry["technique"] for entry in data()["methods"]})
+
+
+def test_replicated_settings_render_and_exclude_unlisted_methods() -> None:
+    methods = hook.load(DOCS)
+    replicated = [method for method in methods if method.replicated]
+    assert replicated
+    assert all(method.technique not in ("jump", "union") for method in replicated)
+    table = hook.render_replications(methods)
+    for method in replicated:
+        assert method.replicated.replace("|", "\\|") in table
+    page = hook.render(f"intro\n\n{hook.REPLICATIONS}\n", DOCS)
+    assert hook.REPLICATIONS not in page and "| Setting |" in page
+

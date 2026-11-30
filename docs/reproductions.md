@@ -23,6 +23,14 @@ drafter depends on the stack around it.
 
 <!-- reproductions-table -->
 
+## Replicated at the economize benchmark setting
+
+Besides the comparisons with published numbers above, the economize authors ran many methods in their own benchmark on
+one large model, with the same prompts, hardware and decoding settings for every method. The table lists each method
+and the setting it ran at. The numbers will be added here once they are final.
+
+<!-- replications -->
+
 ## Adding a reproduction
 
 A reproduction is one entry under `studies:` in `docs/data/reproductions.yaml` plus its result file. The steps:

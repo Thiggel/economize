@@ -10,6 +10,7 @@
 #   result     economize vs paper on the compared setting ("ours vs paper"); required unless not-compared
 #   studies    ids in docs/data/reproductions.yaml that hold the full numbers (optional)
 #   note       one short sentence: what differs, or why no comparison exists yet
+#   replicated the setting at which the economize authors ran the method in their own benchmark (optional)
 #
 # Verdicts: "reproduced" means within the seed spread or the stated tolerance of every compared paper number (or
 # better than the paper where the gap is explained), "partial" means some numbers match and others fall outside it.
@@ -23,6 +24,7 @@ methods:
     result: 2.82× mean speedup, τ 3.73 vs 4.44×, τ 6.1-6.7 (Llama-3.1-8B-Instruct, 5 benchmarks)
     studies: [eagle3-llama-3-1-8b]
     note: economize drafts EAGLE-3 as a chain of 5; the paper's number uses a dynamic draft tree.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens"
   - method: EAGLE-3 (Red Hat speculators drafter)
     technique: eagle3
     paper: https://huggingface.co/RedHatAI/Llama-3.1-8B-Instruct-speculator.eagle3
@@ -39,6 +41,7 @@ methods:
     paper: "2408.15766"
     status: not-compared
     note: Needs drafter training at the paper's scale.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens"
   - method: Medusa-1
     technique: medusa
     paper: "2401.10774"
@@ -46,26 +49,31 @@ methods:
     result: MAT 2.30 vs 2.31, speedup 1.51× vs 1.71× (Vicuna-7B, Spec-Bench)
     studies: [medusa-vicuna-7b]
     note: Acceptance matches; the leaderboard speedup was measured on a different A100 software stack.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens"
   - method: Hydra
     technique: hydra
     paper: "2402.05109"
     status: not-compared
     note: No study against the paper's setting yet.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens"
   - method: ReDrafter
     technique: redrafter
     paper: "2403.09919"
     status: not-compared
     note: No study against the paper's setting yet.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens"
   - method: DFlash
     technique: dflash
     paper: "2602.06036"
     status: not-compared
     note: No study against the paper's setting yet.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens"
   - method: PARD
     technique: pard
     paper: "2504.18583"
     status: not-compared
     note: No study against the paper's setting yet.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens"
   - method: Draft model (speculative sampling)
     technique: draft_model
     paper: "2211.17192"
@@ -73,6 +81,7 @@ methods:
     result: speedup 1.58× vs 1.52×, MAT 2.48 vs 2.28 (Vicuna-7B with vicuna-68m, Spec-Bench)
     studies: [draft-model-vicuna-7b]
     note: economize drafts a fixed 5 tokens where the reference adapts the count, hence the higher MAT.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, a smaller Gemma 4 model as drafter"
   - method: Draft model accelerated by economize techniques
     technique: draft_model_hier
     paper: "2211.17192"
@@ -99,6 +108,7 @@ methods:
     status: reproduced
     result: MAT 1.74 vs 1.73, speedup 1.50× (Vicuna-7B, Spec-Bench)
     studies: [lookup-vicuna-7b]
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy"
   - method: Lookup with a fallback drafter
     technique: hybrid
     paper: https://github.com/apoorvumang/prompt-lookup-decoding
@@ -114,6 +124,7 @@ methods:
     paper: "2311.08252"
     status: not-compared
     note: No study against the paper's setting yet.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy"
   - method: SuffixDecoding
     technique: suffix_decoding
     paper: "2411.04975"
@@ -124,16 +135,19 @@ methods:
     paper: "2502.14856"
     status: not-compared
     note: No study against the paper's setting yet.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, EAGLE-3 drafter with a reduced draft vocabulary"
   - method: LayerSkip (early-exit self-drafting)
     technique: early_exit
     paper: "2404.16710"
     status: not-compared
     note: The released LayerSkip checkpoints are gated.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, exit after block 15 or 30 with a trained adapter"
   - method: Draft & Verify / SWIFT / CLaSp (layer-skip self-drafting)
     technique: layer_skip
     paper: "2410.06916"
     status: not-compared
     note: No study against the papers' settings yet.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, offline layer set"
   - method: Self-drafting through other techniques
     technique: draft_with
     paper: "2410.11305"
@@ -144,6 +158,7 @@ methods:
     paper: "2404.18911"
     status: not-compared
     note: Needs adapter training at the paper's scale.
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens"
   - method: KnapSpec
     technique: knapspec
     paper: "2602.20217"
@@ -154,6 +169,7 @@ methods:
     paper: "2404.12022"
     status: not-compared
     note: Needs training at the paper's scale.
+    replicated: "Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks"
   - method: MagicDec
     technique: magicdec
     paper: "2408.11049"
@@ -169,11 +185,13 @@ methods:
     paper: "2310.05424"
     status: not-compared
     note: Needs exit-model training at the paper's scale.
+    replicated: "Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks"
   - method: DMTD
     technique: dmtd
     paper: "2510.11958"
     status: not-compared
     note: Needs training at the paper's scale.
+    replicated: "Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks"
   # Draft compression
   - method: Draft quantization (QSpec-style)
     technique: draft_quant
@@ -191,31 +209,37 @@ methods:
     paper: "2207.07061"
     status: not-compared
     note: The paper trains T5 encoder-decoders; no decoder-only number to compare with.
+    replicated: "Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks"
   - method: GateSkip
     technique: gateskip
     paper: "2510.13876"
     status: not-compared
     note: Needs gate training at the paper's scale.
+    replicated: "Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks"
   - method: Mixture-of-Depths
     technique: mod
     paper: "2404.02258"
     status: not-compared
     note: The paper pretrains from scratch; economize adds routers to pretrained models.
+    replicated: "Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks"
   - method: FlexiDepth
     technique: flexidepth
     paper: "2503.23798"
     status: not-compared
     note: Needs router training at the paper's scale.
+    replicated: "Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks"
   - method: SkipDecode
     technique: skipdecode
     paper: "2307.02628"
     status: not-compared
     note: The paper fine-tunes OPT models with its schedule; no matching checkpoint.
+    replicated: "Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks"
   - method: LoRA-Drop
     technique: loradrop
     paper: "2601.02569"
     status: not-compared
     note: Needs LoRA training at the paper's scale.
+    replicated: "Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks"
   # Weights
   - method: RTN
     technique: quant
@@ -231,6 +255,7 @@ methods:
     studies: [awq-int4-llama-2-7b, gptq-per-channel-llama-7b, qserve-int4-llama-3-8b, qserve-int4-mistral-7b,
               awq-gsm8k-llama-2-7b]
     note: GPTQ without act-order on LLaMA-7B varies by ±0.34 ppl over calibration seeds; the paper's 6.22 lies inside.
+    replicated: "Gemma-4-31B-it, one H100, INT4; speed and accuracy alone and with EAGLE-3"
   - method: AWQ
     technique: quant
     paper: "2306.00978"
@@ -246,11 +271,13 @@ methods:
     result: HellaSwag 60.50 vs 59.86 (FP8, Llama-3.1-8B); speedup int4wo 1.94× vs 2.03×, float8dq 0.98× vs 1.26×
     studies: [torchao-fp8-llama-3-1-8b]
     note: Quality matches; torchao's speedups use torch.compile, which the eager int8/fp8 paths do not.
+    replicated: "Gemma-4-31B-it, one H100, FP8 and INT8 weights; speed and accuracy alone and with EAGLE-3"
   - method: SmoothQuant, HQQ, NVFP4
     technique: quant
     paper: "2211.10438"
     status: not-compared
     note: No study against the papers' settings yet.
+    replicated: "Gemma-4-31B-it, one H100, SmoothQuant W8A8 and HQQ INT4; speed and accuracy alone and with EAGLE-3"
   - method: QuaRot rotations
     technique: rotate
     paper: "2404.00456"
@@ -263,6 +290,7 @@ methods:
     result: 50% ppl 7.26 vs 7.26 (LLaMA-7B), 2:4 11.29 vs 11.02 (Llama-2-7B); zero-shot 56.2 vs 56.2
     studies: [wanda-llama-7b, wanda-llama-2-7b, wanda-zero-shot-llama-2-7b]
     note: The 2:4 Llama-2 gap also appears with the official Wanda code on the same software stack.
+    replicated: "Gemma-4-31B-it, one H100, 2:4 sparsity; speed and accuracy alone and with EAGLE-3"
   - method: SparseGPT
     technique: prune
     paper: "2301.00774"
@@ -287,6 +315,7 @@ methods:
     status: reproduced
     result: removes layers 21-29 of Llama-2-7B, the same set as the paper
     note: Checked on the removed layers; the paper's benchmark mixture is not fully specified.
+    replicated: "Gemma-4-31B-it, one H100, 25% of the blocks removed; speed and accuracy alone and with EAGLE-3"
   - method: SVD-LLM
     technique: lowrank
     paper: "2403.07378"
@@ -294,6 +323,7 @@ methods:
     result: 20% compression, ppl 7.66 vs 7.94 (LLaMA-7B), 7.30 vs 10.21 (Mistral-7B), 9.49 vs 8.41 (Vicuna-7B)
     studies: [svd-llm-llama-7b, svd-llm-llama-7b-c4, svd-llm-other-7b-models]
     note: Four of five settings match or beat the paper; Vicuna-7B is 1.1 ppl worse, for reasons not yet found.
+    replicated: "Gemma-4-31B-it, one H100, rank 80%; speed and accuracy alone and with EAGLE-3"
   - method: SliceGPT
     technique: slicegpt
     paper: "2401.15024"
@@ -304,6 +334,7 @@ methods:
     paper: "2407.14679"
     status: not-compared
     note: Runs so far use other models than the papers.
+    replicated: "Gemma-4-31B-it, one H100, FLAP at 20% and 25%, uniform; speed and accuracy alone and with EAGLE-3"
   - method: LittleBit
     technique: littlebit
     paper: "2506.13771"
@@ -317,16 +348,19 @@ methods:
     result: ppl increase at 50% +0.70 vs +0.80 (Llama-3-8B), +0.37 vs +0.36 (Llama-2-7B)
     studies: [teal-llama-3-8b, teal-llama-2-7b]
     note: Absolute perplexities differ because the evaluation text differs; the increases match or are smaller.
+    replicated: "Gemma-4-31B-it, one H100, 40% activation sparsity; speed and accuracy alone and with EAGLE-3"
   - method: CATS
     technique: cats
     paper: "2404.08763"
     status: not-compared
     note: No study against the paper's setting yet.
+    replicated: "Gemma-4-31B-it, one H100, 50% and 70% sparsity; speed and accuracy alone and with EAGLE-3"
   - method: Deja Vu
     technique: dejavu
     paper: "2310.17157"
     status: not-compared
     note: Needs predictor training at the paper's scale.
+    replicated: "Gemma-4-31B-it, one H100, 50% sparsity; speed and accuracy alone and with EAGLE-3"
   # KV cache and attention
   - method: KIVI
     technique: kivi
@@ -346,6 +380,7 @@ methods:
     result: Mistral-7B ppl +0.007 vs +0.00; Llama-3-8B-Instruct GSM8K drop −1.52 vs −0.46
     studies: [kv-fp8-mistral-7b, kv-fp8-llama-3-8b-instruct]
     note: The reference uses calibrated KV scales; the unscaled e4m3 run loses more on GSM8K (scaled run pending).
+    replicated: "Gemma-4-31B-it (bf16), one H100, batch 1, greedy, FP8 KV cache"
   - method: FP8 KV cache (fused kernel)
     technique: kv_fp8_fused
     paper: "2209.05433"

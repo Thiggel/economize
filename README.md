@@ -217,6 +217,45 @@ Every method economize implements, the result we measured against the number its
 | Method | Technique | Result (economize vs paper) | Status |
 |---|---|---|---|
 | [MInference](https://arxiv.org/abs/2407.02490) | [`minference`](https://thiggel.github.io/economize/tutorials/minference/) | — | ⚪ Not yet compared: No study against the paper's setting yet. |
+
+**Replicated at the economize benchmark setting** (34 methods)
+
+| Method | Technique | Setting |
+|---|---|---|
+| [EAGLE-3 (released drafter)](https://arxiv.org/abs/2503.01840) | [`eagle3`](https://thiggel.github.io/economize/tutorials/eagle3/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens |
+| [HASS](https://arxiv.org/abs/2408.15766) | [`eagle`](https://thiggel.github.io/economize/tutorials/eagle/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens |
+| [Medusa-1](https://arxiv.org/abs/2401.10774) | [`medusa`](https://thiggel.github.io/economize/tutorials/medusa/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens |
+| [Hydra](https://arxiv.org/abs/2402.05109) | [`hydra`](https://thiggel.github.io/economize/tutorials/hydra/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens |
+| [ReDrafter](https://arxiv.org/abs/2403.09919) | [`redrafter`](https://thiggel.github.io/economize/tutorials/redrafter/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens |
+| [DFlash](https://arxiv.org/abs/2602.06036) | [`dflash`](https://thiggel.github.io/economize/tutorials/dflash/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens |
+| [PARD](https://arxiv.org/abs/2504.18583) | [`pard`](https://thiggel.github.io/economize/tutorials/pard/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens |
+| [Draft model (speculative sampling)](https://arxiv.org/abs/2211.17192) | [`draft_model`](https://thiggel.github.io/economize/tutorials/draft_model/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, a smaller Gemma 4 model as drafter |
+| [Prompt lookup](https://github.com/apoorvumang/prompt-lookup-decoding) | [`lookup`](https://thiggel.github.io/economize/tutorials/lookup/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy |
+| [REST](https://arxiv.org/abs/2311.08252) | [`rest`](https://thiggel.github.io/economize/tutorials/rest/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy |
+| [FR-Spec](https://arxiv.org/abs/2502.14856) | [`frspec`](https://thiggel.github.io/economize/tutorials/frspec/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, EAGLE-3 drafter with a reduced draft vocabulary |
+| [LayerSkip (early-exit self-drafting)](https://arxiv.org/abs/2404.16710) | [`early_exit`](https://thiggel.github.io/economize/tutorials/early_exit/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, exit after block 15 or 30 with a trained adapter |
+| [Draft & Verify / SWIFT / CLaSp (layer-skip self-drafting)](https://arxiv.org/abs/2410.06916) | [`layer_skip`](https://thiggel.github.io/economize/tutorials/layer_skip/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, offline layer set |
+| [Kangaroo](https://arxiv.org/abs/2404.18911) | [`kangaroo`](https://thiggel.github.io/economize/tutorials/kangaroo/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, drafter trained with economize on 64M tokens |
+| [Hidden Transfer](https://arxiv.org/abs/2404.12022) | [`hidden_transfer`](https://thiggel.github.io/economize/tutorials/hidden_transfer/) | Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks |
+| [FREE](https://arxiv.org/abs/2310.05424) | [`free`](https://thiggel.github.io/economize/tutorials/free/) | Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks |
+| [DMTD](https://arxiv.org/abs/2510.11958) | [`dmtd`](https://thiggel.github.io/economize/tutorials/dmtd/) | Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks |
+| [CALM](https://arxiv.org/abs/2207.07061) | [`calm`](https://thiggel.github.io/economize/tutorials/calm/) | Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks |
+| [GateSkip](https://arxiv.org/abs/2510.13876) | [`gateskip`](https://thiggel.github.io/economize/tutorials/gateskip/) | Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks |
+| [Mixture-of-Depths](https://arxiv.org/abs/2404.02258) | [`mod`](https://thiggel.github.io/economize/tutorials/mod/) | Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks |
+| [FlexiDepth](https://arxiv.org/abs/2503.23798) | [`flexidepth`](https://thiggel.github.io/economize/tutorials/flexidepth/) | Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks |
+| [SkipDecode](https://arxiv.org/abs/2307.02628) | [`skipdecode`](https://thiggel.github.io/economize/tutorials/skipdecode/) | Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks |
+| [LoRA-Drop](https://arxiv.org/abs/2601.02569) | [`loradrop`](https://thiggel.github.io/economize/tutorials/loradrop/) | Gemma-4-31B-it (bf16), one H100; speed and accuracy on 13 tasks |
+| [GPTQ](https://arxiv.org/abs/2210.17323) | [`quant`](https://thiggel.github.io/economize/tutorials/quant/) | Gemma-4-31B-it, one H100, INT4; speed and accuracy alone and with EAGLE-3 |
+| [torchao FP8 / INT8 / INT4 weights](https://github.com/pytorch/ao) | [`quant`](https://thiggel.github.io/economize/tutorials/quant/) | Gemma-4-31B-it, one H100, FP8 and INT8 weights; speed and accuracy alone and with EAGLE-3 |
+| [SmoothQuant, HQQ, NVFP4](https://arxiv.org/abs/2211.10438) | [`quant`](https://thiggel.github.io/economize/tutorials/quant/) | Gemma-4-31B-it, one H100, SmoothQuant W8A8 and HQQ INT4; speed and accuracy alone and with EAGLE-3 |
+| [Wanda](https://arxiv.org/abs/2306.11695) | [`prune`](https://thiggel.github.io/economize/tutorials/prune/) | Gemma-4-31B-it, one H100, 2:4 sparsity; speed and accuracy alone and with EAGLE-3 |
+| [ShortGPT](https://arxiv.org/abs/2403.03853) | [`depth_prune`](https://thiggel.github.io/economize/tutorials/depth_prune/) | Gemma-4-31B-it, one H100, 25% of the blocks removed; speed and accuracy alone and with EAGLE-3 |
+| [SVD-LLM](https://arxiv.org/abs/2403.07378) | [`lowrank`](https://thiggel.github.io/economize/tutorials/lowrank/) | Gemma-4-31B-it, one H100, rank 80%; speed and accuracy alone and with EAGLE-3 |
+| [FLAP / LLM-Pruner / Minitron width pruning](https://arxiv.org/abs/2407.14679) | [`width_prune`](https://thiggel.github.io/economize/tutorials/width_prune/) | Gemma-4-31B-it, one H100, FLAP at 20% and 25%, uniform; speed and accuracy alone and with EAGLE-3 |
+| [TEAL](https://arxiv.org/abs/2408.14690) | [`teal`](https://thiggel.github.io/economize/tutorials/teal/) | Gemma-4-31B-it, one H100, 40% activation sparsity; speed and accuracy alone and with EAGLE-3 |
+| [CATS](https://arxiv.org/abs/2404.08763) | [`cats`](https://thiggel.github.io/economize/tutorials/cats/) | Gemma-4-31B-it, one H100, 50% and 70% sparsity; speed and accuracy alone and with EAGLE-3 |
+| [Deja Vu](https://arxiv.org/abs/2310.17157) | [`dejavu`](https://thiggel.github.io/economize/tutorials/dejavu/) | Gemma-4-31B-it, one H100, 50% sparsity; speed and accuracy alone and with EAGLE-3 |
+| [FP8 KV cache](https://arxiv.org/abs/2209.05433) | [`kv_fp8`](https://thiggel.github.io/economize/tutorials/kv_fp8/) | Gemma-4-31B-it (bf16), one H100, batch 1, greedy, FP8 KV cache |
 <!-- method-status:end -->
 
 ## Model zoo
